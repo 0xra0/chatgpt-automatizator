@@ -8,18 +8,21 @@
 // props.composerController.view — the only reliable way to update ProseMirror's
 // internal state in WebKitGTK (synthetic events and execCommand don't work).
 //
-// Performance: all DOM queries are scoped, the fiber search is cached, and
-// localStorage writes are batched (not on every poll) to avoid blocking the
-// main thread and freezing the UI.
+// Performance: polling pauses during window resize/fullscreen transitions
+// (when ChatGPT's React app is doing heavy re-rendering and the DOM is
+// unstable), uses requestAnimationFrame instead of setInterval, batches
+// localStorage writes, and scopes all DOM queries to avoid blocking the
+// WebKitGTK main thread (which handles both JS and rendering).
 (function () {
   if (window.__CG_AUTOMATOR__) return;
   window.__CG_AUTOMATOR__ = true;
 
   var WORD = "continue";
   var RESET_MS = 4000;
-  var POLL_MS = 800;       // slightly slower to reduce CPU
+  var POLL_MS = 1000;        // poll interval (1s — gentle on the main thread)
   var SETTLE_MS = 1000;
-  var LOG_FLUSH_MS = 5000; // batch localStorage writes every 5s
+  var LOG_FLUSH_MS = 5000;   // batch localStorage writes every 5s
+  var RESUME_DELAY_MS = 800; // wait after resize ends before resuming polls
 
   var generating = false;
   var pendingTimer = null;
@@ -29,6 +32,65 @@
   var log = [];
   var logDirty = false;
   var pmView = null; // ProseMirror EditorView, found via React fiber.
+
+  // --- Pause during resize / fullscreen transitions ---
+  // When the window resizes (including fullscreen toggle), ChatGPT's React
+  // app does heavy re-rendering. Running DOM queries during that time blocks
+  // the WebKitGTK main thread (shared by JS + rendering), causing a freeze.
+  // We pause polling until the resize settles.
+  var paused = false;
+  var resumeTimer = null;
+  var resizeCount = 0;
+
+  function pausePolling() {
+    paused = true;
+    resizeCount++;
+    if (resumeTimer) clearTimeout(resumeTimer);
+  }
+
+  function scheduleResume() {
+    if (resumeTimer) clearTimeout(resumeTimer);
+    var myCount = resizeCount;
+    resumeTimer = setTimeout(function () {
+      // Only resume if no new resize happened while we were waiting.
+      if (myCount === resizeCount) {
+        paused = false;
+      }
+    }, RESUME_DELAY_MS);
+  }
+
+  // ResizeObserver fires on every layout change — debounce it.
+  var resizeObs = null;
+  try {
+    resizeObs = new ResizeObserver(function () {
+      pausePolling();
+      scheduleResume();
+    });
+    // Observe the document body — catches all layout changes.
+    if (document.body) {
+      resizeObs.observe(document.body);
+    } else {
+      document.addEventListener("DOMContentLoaded", function () {
+        if (resizeObs && document.body) resizeObs.observe(document.body);
+      }, { once: true });
+    }
+  } catch (e) {
+    // ResizeObserver not available — fall back to window resize event.
+    window.addEventListener("resize", function () {
+      pausePolling();
+      scheduleResume();
+    });
+  }
+
+  // Also pause on visibility change (tab switch, minimize).
+  document.addEventListener("visibilitychange", function () {
+    if (document.hidden) {
+      paused = true;
+    } else {
+      pausePolling();
+      scheduleResume();
+    }
+  });
 
   // --- Logging (batched to avoid blocking the main thread) ---
 
@@ -59,7 +121,6 @@
 
   // --- Streaming detection (scoped DOM query) ---
 
-  // Cache the composer form scope so we don't query the whole document.
   function getComposerScope() {
     return document.querySelector("form[data-chatgpt-composer]") ||
       document.querySelector("main") || document;
@@ -151,7 +212,6 @@
     }
 
     // Try specific elements only — avoid scanning ALL DOM elements.
-    // The editor's closest ancestors always have React fibers.
     var selectors = [
       "div[contenteditable=true]",
       "div[role=textbox]",
@@ -187,7 +247,6 @@
       return false;
     }
 
-    // Clear existing content: select all, then delete.
     var state = view.state;
     var tr = state.tr.setSelection(
       state.selection.constructor.create(
@@ -215,8 +274,7 @@
       var btn = document.querySelector('button[type="submit"][aria-label="Send"]') ||
         document.querySelector('button[aria-label="Send"]');
       if (!btn) {
-        var submits = document.querySelector('button[type="submit"]:not([disabled])');
-        btn = submits;
+        btn = document.querySelector('button[type="submit"]:not([disabled])');
       }
       if (btn && !btn.disabled) {
         btn.click();
@@ -247,7 +305,6 @@
     addLog("onReplyComplete, inserting: " + WORD);
     signalDone();
 
-    // Insert the word via ProseMirror API.
     var ok = insertText(WORD);
     if (!ok) {
       addLog("insertText failed, trying paste fallback");
@@ -263,11 +320,28 @@
       }
     }
 
-    // Wait for React to process, then click Send.
     setTimeout(clickSend, 300);
   }
 
-  // --- Main poll loop ---
+  // --- Main poll loop (requestAnimationFrame-based, pause-aware) ---
+  //
+  // We use requestAnimationFrame + a time check instead of setInterval.
+  // rAF naturally pauses when the tab/window is not visible and yields
+  // to the rendering pipeline, preventing main-thread starvation.
+  // We also skip ticks while paused (resize/fullscreen transition).
+
+  var lastTickTime = 0;
+
+  function loop(timestamp) {
+    requestAnimationFrame(loop);
+    if (paused) {
+      lastTickTime = timestamp; // reset so we don't fire immediately on resume
+      return;
+    }
+    if (timestamp - lastTickTime < POLL_MS) return;
+    lastTickTime = timestamp;
+    tick();
+  }
 
   function tick() {
     try {
@@ -286,6 +360,12 @@
           addLog("streaming maybe ENDED, debouncing");
           pendingTimer = setTimeout(function () {
             pendingTimer = null;
+            if (paused) {
+              // Don't fire during a resize — wait for the next tick.
+              generating = false;
+              addLog("deferred: paused during debounce");
+              return;
+            }
             if (generating && !isStreaming()) {
               generating = false;
               addLog("confirmed: streaming ended");
@@ -301,7 +381,7 @@
 
   function start() {
     addLog("start() readyState=" + document.readyState);
-    setInterval(tick, POLL_MS);
+    requestAnimationFrame(loop);
     // Flush log on page unload.
     window.addEventListener("beforeunload", flushLog);
   }
