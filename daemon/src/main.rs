@@ -1,13 +1,17 @@
-//! chatgpt-continue — a tiny background daemon that auto-sends "continue" to
-//! the ChatGPT Pake window after ChatGPT finishes replying.
+//! chatgpt-continue — a tiny background daemon that monitors the ChatGPT
+//! Pake window and logs when ChatGPT finishes replying.
 //!
 //! Detection: the Pake webview runs an injected `custom.js` that flips
 //! `document.title` to `__CG_DONE__<count>` when a reply completes. Pake
 //! propagates the document title to the Wayland window title, which Hyprland
 //! exposes via `hyprctl clients` (JSON). This daemon polls that title over the
-//! Hyprland command socket and, on a new `__CG_DONE__<count>`, focuses the
-//! window and types `continue` + Enter through Hyprland's `send_shortcut`
-//! dispatcher.
+//! Hyprland command socket and logs each new sentinel.
+//!
+//! The actual "continue" message is sent by `custom.js` inside the webview:
+//! it finds the ProseMirror EditorView via the React fiber tree and calls
+//! `view.dispatch(tr.insertText("continue"))` — the only reliable way to
+//! update ProseMirror's internal state in WebKitGTK. It then clicks the Send
+//! button. This daemon is a monitor/backup only.
 //!
 //! Zero non-std dependencies. Single static binary. Sleeps between polls so it
 //! is idle almost all the time.
@@ -60,11 +64,14 @@ fn main() -> ExitCode {
                     if count > last_done {
                         last_done = count;
                         info!(
-                            "reply complete (sentinel #{}), sending {:?}",
+                            "reply complete (sentinel #{}) — custom.js handles sending {:?}",
                             count,
                             cfg.word
                         );
-                        send_continue(&cfg, &win);
+                        // custom.js (injected in the Pake webview) detects reply
+                        // completion, inserts the word via the ProseMirror
+                        // EditorView API, and clicks the Send button.
+                        // The daemon only monitors.
                     }
                 }
             }
@@ -88,7 +95,10 @@ fn parse_done_sentinel(title: &str) -> Option<i64> {
     rest.parse::<i64>().ok()
 }
 
-/// Focus the ChatGPT window, type the word, then press Enter.
+/// Focus the ChatGPT window and type the word via send_shortcut.
+/// NOTE: Not currently used — custom.js handles pasting + sending inside the
+/// webview. Kept as a fallback for environments where custom.js isn't injected.
+#[allow(dead_code)]
 fn send_continue(cfg: &Config, win: &hypr::Client) {
     let class = win
         .class
@@ -96,19 +106,19 @@ fn send_continue(cfg: &Config, win: &hypr::Client) {
         .unwrap_or_else(|| cfg.window_class.clone());
     let target = format!("class:{}", class);
 
-    // Bring the window forward so the keystrokes land in it. Hyprland on
-    // Wayland can focus another window from a client, unlike the agent-desktop
-    // Mutter-portal path.
+    // Bring the window forward so the keystrokes land in it.
     let _ = hypr::dispatch(&format!(
         "hl.dsp.focus({{ window = {:?} }})",
         target
     ));
 
-    // Small let the focus take effect before typing.
+    // Let the focus take effect before typing.
     thread::sleep(Duration::from_millis(cfg.focus_settle_ms));
 
-    // Type the word one key at a time. Hyprland keysym names for plain letters
-    // are just the lower-case letter.
+    // Type the word one key at a time via send_shortcut. This reliably types
+    // into ProseMirror (real key events). custom.js watches the composer for
+    // the word and clicks the Send button when it appears (Enter can't submit
+    // ProseMirror forms).
     for ch in cfg.word.chars() {
         let key = char_to_keysym(ch);
         let req = format!(
@@ -119,15 +129,6 @@ fn send_continue(cfg: &Config, win: &hypr::Client) {
             warn!("send_shortcut {:?} failed: {}", key, e);
         }
         thread::sleep(Duration::from_millis(cfg.key_interval_ms));
-    }
-
-    // Submit with Enter.
-    let req = format!(
-        "dispatch hl.dsp.send_shortcut({{ key = \"return\", mods = \"\", arg = {:?} }})",
-        target
-    );
-    if let Err(e) = hypr::dispatch_raw(&req) {
-        warn!("send return failed: {}", e);
     }
 }
 
