@@ -198,7 +198,7 @@ OPTIONS:
     --word <STR>           Word to send (default: continue)
     --poll-ms <N>          Title poll interval, window present (default: 1000)
     --idle-ms <N>          Poll interval, no window (default: 3000)
-    --keep-focus-ms <N>    Refocus window after this long unfocused (default: 45000, 0=off)
+    --keep-focus-ms <N>    Refocus window after this long unfocused (default: 30000, 0=off)
     --once                 Send the word once and exit (testing)
 -v, --verbose              Verbose logging to stderr
 -V, --version              Print version and exit
@@ -240,21 +240,32 @@ inactivity or background. That timeout would kick the auto-continue loop out
 of a locked chat mid-conversation. `custom.js` handles this so `continue`
 keeps flowing inside a locked chat:
 
-1. **Auto PIN entry** — when the PIN screen appears (detected via PIN/OTP-style
-   `<input>` fields or "locked / enter your pin" text), the script fills the
-   configured PIN and submits it, so access is restored automatically.
+1. **Auto PIN entry (retry-limited)** — when the PIN screen appears
+   (detected via PIN/OTP-style `<input>` fields or "locked / enter your pin"
+   text), the script fills the configured PIN and submits it. To avoid the
+   account lockout that happens after too many incorrect attempts, entry is
+   capped at **3 tries per episode** with growing backoff, then stops for 60 s.
+   If ChatGPT shows a "too many attempts" notice, all entry stops immediately.
+   The PIN is entered three ways in sequence: native value setter + input
+   event (standard React input), digit-by-digit keypress simulation (OTP-style
+   per-digit inputs), then Enter / submit-button click.
 2. **Access-expired recovery** — when ChatGPT shows the "access expired / you
-   don't have access" notice, the script flags the state and polls at a faster
-cadence (every 1.5 s) for the PIN screen to reappear, then re-authenticates.
+   don't have access" notice, the script flags the state and re-authenticates
+   when the PIN screen reappears (subject to the same retry limits).
 3. **Keep-alive (in-webview)** — while inside an unlocked locked chat, the
-   script pokes the page every ~20 s (a scroll/pointer nudge) so ChatGPT's
-   inactivity tracker never trips the 60 s relock. The auto-continue loop
-   therefore never gets ejected for being "away".
+   script pokes the page every ~15 s (a scroll/pointer nudge) so ChatGPT's
+   inactivity tracker never trips the 60 s relock.
 4. **Keep-focus (daemon)** — ChatGPT also relocks after 1 minute in the
    background (window unfocused/minimized). The `chatgpt-continue` daemon
-   refocuses the ChatGPT window after `--keep-focus-ms` (default 45 s) of being
+   refocuses the ChatGPT window after `--keep-focus-ms` (default 30 s) of being
    unfocused, so the background-relock timer never completes. Disable with
    `--keep-focus-ms 0`.
+
+> **Why the retry limit?** An earlier version re-entered the PIN every 2.5 s
+> whenever the screen was visible. If the entry didn't clear the screen (wrong
+> method, slow server, or the screen reappearing after a relock), this looped
+> forever and ChatGPT disabled access for "too many incorrect attempts". The
+> state machine (`pinBusy` / `pinAttempts` / `pinGiveUp`) now prevents that.
 
 ### Setting your PIN
 

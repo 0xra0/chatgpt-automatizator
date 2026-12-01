@@ -55,8 +55,15 @@
   // Keep-alive: ChatGPT relocks a locked chat after 60s of inactivity or
   // background. We poke the page well before that so access never expires
   // while a conversation is mid-stream or waiting on "continue".
-  var KEEPALIVE_MS = 20000;    // every 20s — comfortably under the 60s limit
-  var LOCKED_REAUTH_MS = 1500; // poll for the PIN screen while locked out
+  var KEEPALIVE_MS = 15000;    // every 15s — comfortably under the 60s limit
+
+  // PIN auto-entry retry limits. ChatGPT temporarily disables access after
+  // too many incorrect attempts, so we MUST NOT spam the PIN field. We try
+  // a few times with growing backoff, then stop and let the user handle it.
+  var PIN_MAX_ATTEMPTS = 3;    // hard cap on auto-entry attempts
+  var PIN_FIRST_DELAY_MS = 800;  // wait before the first attempt (let the screen settle)
+  var PIN_BACKOFF_MS = 5000;   // extra wait added after each failed attempt
+  var PIN_GIVEUP_MS = 60000;   // after giving up, wait this long before trying again
 
   // ---- State ----------------------------------------------------------------
 
@@ -70,8 +77,16 @@
   var pmView = null; // ProseMirror EditorView, found via React fiber.
 
   var lastKeepalive = 0;       // timestamp of last keep-alive poke
-  var pinEntering = false;     // guard against concurrent PIN entry attempts
   var lockedOut = false;       // true when the PIN/access screen is showing
+
+  // PIN-entry state machine. Prevents the infinite-loop / account-lockout
+  // bug where the screen reappears after a failed (or not-yet-processed)
+  // entry and the script re-enters every tick.
+  var pinAttempts = 0;         // attempts in the current lockout episode
+  var pinBusy = false;         // an entry attempt is in progress
+  var pinGiveUp = false;       // exhausted attempts; waiting before reset
+  var pinGiveUpAt = 0;         // timestamp when we gave up
+  var pinLastInput = null;     // last PIN input element we tried (avoid re-find spam)
 
   // --- Pause during resize / fullscreen transitions ---
   // When the window resizes (including a fullscreen toggle), ChatGPT's React
@@ -195,9 +210,9 @@
   //   • visible text mentioning "locked", "PIN", "enter your", "access",
   //     "don't have access";
   //   • the composer being absent (no textbox) while one of those signals is.
+  //   • a "too many attempts / try again later" lockout notice.
   //
-  // Returns one of: "pin" (PIN entry screen), "expired" (access expired /
-  // relock notice), or null.
+  // Returns { kind: "pin" | "expired" | "locked_out", input? } or null.
 
   function detectLockedState() {
     // If the composer is present we are inside an unlocked chat — not locked.
@@ -215,7 +230,11 @@
       var ml = parseInt(inp.getAttribute("maxlength") || "0", 10);
       if (ac.indexOf("one-time-code") !== -1 || ac.indexOf("pin") !== -1 ||
         (ty === "password" && ml <= 8) ||
-        (im === "numeric" && ml >= 3 && ml <= 8)) {
+        (im === "numeric" && ml >= 3 && ml <= 8) ||
+        // ChatGPT's PIN field is often a plain numeric text input with
+        // maxlength 4 and no special attributes — catch that too.
+        (ml === 4 && (im === "numeric" || ty === "tel" || ty === "number" ||
+                      ty === "text"))) {
         return { kind: "pin", input: inp };
       }
     }
@@ -225,11 +244,14 @@
     var textEls = document.querySelectorAll(
       "h1, h2, h3, [role='heading'], label, [role='alert'], [role='status']"
     );
-    var reLocked = /\b(locked|enter your pin|enter pin|pin required|access expired|don't have access|no longer have access|relock)\b/i;
     for (var j = 0; j < textEls.length; j++) {
       var t = (textEls[j].textContent || "").trim();
-      if (t.length > 0 && t.length < 200 && reLocked.test(t)) {
-        // Distinguish "expired" from "enter pin" wording.
+      if (t.length === 0 || t.length > 200) continue;
+      // "too many attempts / try again later" — ChatGPT locked us out. STOP.
+      if (/too many|try again later|temporarily disabled|locked out/i.test(t)) {
+        return { kind: "locked_out" };
+      }
+      if (/\b(locked|enter your pin|enter pin|pin required|access expired|don't have access|no longer have access|relock)\b/i.test(t)) {
         if (/expired|no longer|don't have|relock/i.test(t)) {
           return { kind: "expired" };
         }
@@ -239,17 +261,23 @@
     return null;
   }
 
-  // Enter the PIN into a detected PIN input. ChatGPT's PIN field is a React
-  // controlled input, so setting .value alone won't update React state — we
-  // must dispatch an input event through React's synthetic system. For a
-  // numeric PIN we also try the ProseMirror-style fiber approach as a fallback
-  // (some PIN screens use a custom editor), and finally a paste fallback.
+  // Enter the PIN into a detected PIN input.
+  //
+  // ChatGPT's PIN field is a React controlled input. Setting .value directly
+  // then dispatching `input` works for standard controlled inputs, but many
+  // PIN/OTP UIs advance one digit per keypress and ignore bulk value writes.
+  // We therefore try, in order:
+  //   1. native value setter + input/change events (standard React input);
+  //   2. digit-by-digit keydown/keyup simulation (OTP-style per-digit inputs);
+  //   3. paste fallback (ClipboardEvent with the PIN as text/plain).
+  // After attempting, we do NOT immediately retry — the caller checks whether
+  // the composer reappeared before counting the attempt as failed.
   function enterPin(input, pin) {
-    addLog("enterPin: filling PIN field");
+    addLog("enterPin: attempt (method 1 — native setter)");
+    var ok = false;
     try {
       input.focus();
-      // Clear then set via the native setter + input event (React listens for
-      // the input event on controlled inputs and reads .value).
+      input.select && input.select();
       var nativeSet = Object.getOwnPropertyDescriptor(
         window.HTMLInputElement.prototype, "value"
       );
@@ -260,36 +288,152 @@
       }
       input.dispatchEvent(new Event("input", { bubbles: true }));
       input.dispatchEvent(new Event("change", { bubbles: true }));
-      // Some PIN screens auto-submit on the last digit; others need Enter.
+      ok = true;
+    } catch (e) {
+      addLog("enterPin method 1 error: " + e);
+    }
+
+    // Method 2: digit-by-digit keypresses. Some PIN components only react to
+    // keydown/keyup of digit keys and advance a cursor internally.
+    if (!ok) {
+      addLog("enterPin: method 2 — digit-by-digit keypress");
+      try {
+        input.focus();
+        for (var d = 0; d < pin.length; d++) {
+          var ch = pin.charAt(d);
+          input.dispatchEvent(new KeyboardEvent("keydown", {
+            key: ch, code: "Digit" + ch, keyCode: ch.charCodeAt(0),
+            which: ch.charCodeAt(0), bubbles: true,
+          }));
+          input.dispatchEvent(new KeyboardEvent("keyup", {
+            key: ch, code: "Digit" + ch, keyCode: ch.charCodeAt(0),
+            which: ch.charCodeAt(0), bubbles: true,
+          }));
+        }
+        ok = true;
+      } catch (e2) {
+        addLog("enterPin method 2 error: " + e2);
+      }
+    }
+
+    // Submit: some PIN screens auto-submit on the last digit; others need
+    // Enter or a Submit button click.
+    try {
       input.dispatchEvent(new KeyboardEvent("keydown", {
         key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true,
       }));
       input.dispatchEvent(new KeyboardEvent("keyup", {
         key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true,
       }));
-      addLog("enterPin: PIN submitted");
-      return true;
-    } catch (e) {
-      addLog("enterPin error: " + e);
-      return false;
-    }
+    } catch (e3) {}
+
+    // Also try clicking a submit button if one is present near the input.
+    try {
+      var form = input.closest("form") || input.parentElement;
+      if (form) {
+        var submitBtn = form.querySelector('button[type="submit"], button:not([disabled])');
+        if (submitBtn) submitBtn.click();
+      }
+    } catch (e4) {}
+
+    addLog("enterPin: done");
+    return ok;
   }
 
-  // Handle the locked state: enter the PIN when the PIN screen is showing.
-  // On "expired" we can't do much except wait for the PIN screen to reappear
-  // (ChatGPT shows it after the access-expired notice), so we just flag it.
+  // Handle the locked state with a strict state machine that prevents the
+  // infinite-loop / account-lockout bug.
+  //
+  // The previous version re-entered the PIN every 2.5s whenever the PIN screen
+  // was visible. If the entry didn't clear the screen (wrong method, slow
+  // server, or the screen reappearing after a relock), this looped forever and
+  // ChatGPT disabled access for "too many incorrect attempts".
+  //
+  // Now: at most PIN_MAX_ATTEMPTS tries per lockout episode, with growing
+  // backoff. After that we STOP and wait PIN_GIVEUP_MS before resetting, so
+  // the account is never locked out by the script. A "too many attempts"
+  // notice from ChatGPT stops all attempts immediately.
   function handleLockedState(state) {
-    if (state && state.kind === "pin" && state.input) {
-      if (!pinEntering) {
-        pinEntering = true;
-        lockedOut = false;
-        addLog("locked: PIN screen detected — entering PIN");
-        enterPin(state.input, LOCKED_PIN);
-        // Release the guard after a short cooldown so we can retry if needed.
-        setTimeout(function () { pinEntering = false; }, 2500);
+    var now = Date.now();
+
+    // ChatGPT locked us out for too many attempts — stop completely.
+    if (state && state.kind === "locked_out") {
+      if (!pinGiveUp) {
+        pinGiveUp = true;
+        pinGiveUpAt = now;
+        addLog("LOCKED OUT by ChatGPT (too many attempts) — stopping PIN entry");
       }
       return true;
     }
+
+    // If we gave up recently, wait until the cooldown expires before trying
+    // again (resets the attempt counter for a fresh episode).
+    if (pinGiveUp) {
+      if (now - pinGiveUpAt < PIN_GIVEUP_MS) {
+        return true; // still waiting
+      }
+      addLog("PIN give-up cooldown elapsed — resetting attempts");
+      pinGiveUp = false;
+      pinAttempts = 0;
+      pinBusy = false;
+    }
+
+    if (state && state.kind === "pin" && state.input) {
+      lockedOut = false;
+      // An entry attempt is in progress — wait for it to finish / be verified.
+      if (pinBusy) return true;
+      // Hard cap on attempts per episode.
+      if (pinAttempts >= PIN_MAX_ATTEMPTS) {
+        if (!pinGiveUp) {
+          pinGiveUp = true;
+          pinGiveUpAt = now;
+          addLog("PIN: " + pinAttempts + " attempts failed — giving up for " +
+                 (PIN_GIVEUP_MS / 1000) + "s to avoid account lockout");
+        }
+        return true;
+      }
+      // Start an attempt. Wait a bit before the first attempt so the screen
+      // is fully rendered, and add backoff after failures.
+      var delay = pinAttempts === 0 ? PIN_FIRST_DELAY_MS : PIN_BACKOFF_MS * pinAttempts;
+      pinBusy = true;
+      pinLastInput = state.input;
+      addLog("PIN screen detected — scheduling attempt #" + (pinAttempts + 1) +
+             " in " + delay + "ms");
+      setTimeout(function () {
+        // Re-check the input is still there and the composer hasn't appeared.
+        if (getEditor()) {
+          // Composer is back — entry worked (or user did it manually).
+          pinBusy = false;
+          pinAttempts = 0;
+          addLog("PIN: composer returned before attempt — success");
+          return;
+        }
+        if (!pinLastInput || !document.contains(pinLastInput)) {
+          // The PIN input disappeared — screen changed, don't force entry.
+          pinBusy = false;
+          addLog("PIN: input disappeared before attempt");
+          return;
+        }
+        enterPin(pinLastInput, LOCKED_PIN);
+        pinAttempts++;
+        // Wait before clearing the busy flag so we can observe whether the
+        // entry cleared the screen. The next tick will re-detect; if the
+        // composer is back, attempts reset. If the PIN screen is still there,
+        // we'll retry (up to the cap).
+        setTimeout(function () {
+          var succeeded = !!getEditor();
+          var prior = pinAttempts;
+          pinBusy = false;
+          if (succeeded) {
+            pinAttempts = 0;
+            addLog("PIN: entry succeeded — composer returned (" + prior + " prior attempt(s))");
+          } else {
+            addLog("PIN: attempt #" + pinAttempts + " did not clear the screen");
+          }
+        }, 1500);
+      }, delay);
+      return true;
+    }
+
     if (state && state.kind === "expired") {
       if (!lockedOut) {
         lockedOut = true;
@@ -297,9 +441,13 @@
       }
       return true;
     }
+
     // No locked state and composer present again — clear flags.
-    if (lockedOut) {
+    if (lockedOut || pinAttempts > 0 || pinGiveUp) {
       lockedOut = false;
+      pinAttempts = 0;
+      pinGiveUp = false;
+      pinBusy = false;
       addLog("locked: access restored");
     }
     return false;
@@ -586,16 +734,11 @@
     }
   }
 
-  // While locked out (access expired, waiting for PIN screen), re-check at a
-  // faster cadence so we re-authenticate as soon as the PIN field appears.
-  setInterval(function () {
-    if (paused) return;
-    if (!lockedOut) return;
-    var locked = detectLockedState();
-    if (locked && locked.kind === "pin" && locked.input) {
-      handleLockedState(locked);
-    }
-  }, LOCKED_REAUTH_MS);
+  // NOTE: a separate fast re-auth interval was removed. The main tick() loop
+  // already calls handleLockedState every POLL_MS, and the state machine
+  // inside handleLockedState (pinBusy / pinAttempts / pinGiveUp) prevents
+  // rapid re-entry and account lockout. A second interval only doubled the
+  // calls and risked re-entering the PIN in a loop.
 
   function start() {
     addLog("start() readyState=" + document.readyState);

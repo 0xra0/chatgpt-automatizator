@@ -34,7 +34,7 @@ impl Default for Config {
             idle_ms: 3000,
             focus_settle_ms: 120,
             key_interval_ms: 45,
-            keep_focus_ms: 45000,
+            keep_focus_ms: 30000,
             verbose: false,
             once: false,
         }
@@ -112,7 +112,7 @@ fn print_help() {
              --idle-ms <N>          Poll interval, no window (default: 3000)\n\
              --focus-settle-ms <N>  Pause after focus before typing (default: 120)\n\
              --key-interval-ms <N>  Pause between keystrokes (default: 45)\n\
-             --keep-focus-ms <N>    Refocus window after this long unfocused (default: 45000, 0=off)\n\
+             --keep-focus-ms <N>    Refocus window after this long unfocused (default: 30000, 0=off)\n\
              --once                 Send the word once to the target window and exit\n\
          -v, --verbose              Verbose logging to stderr\n\
          -V, --version             Print version and exit\n\
