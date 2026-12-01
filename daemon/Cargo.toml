@@ -1,0 +1,21 @@
+[package]
+name = "chatgpt-continue"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Tiny background daemon that auto-sends 'continue' to ChatGPT after it replies."
+license = "MIT"
+
+[[bin]]
+name = "chatgpt-continue"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[dependencies]
+# None. The daemon talks to Hyprland via its Unix socket using only std.
