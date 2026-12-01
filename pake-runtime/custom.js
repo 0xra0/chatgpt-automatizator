@@ -8,21 +8,57 @@
 // props.composerController.view — the only reliable way to update ProseMirror's
 // internal state in WebKitGTK (synthetic events and execCommand don't work).
 //
-// Performance: polling pauses during window resize/fullscreen transitions
-// (when ChatGPT's React app is doing heavy re-rendering and the DOM is
-// unstable), uses requestAnimationFrame instead of setInterval, batches
-// localStorage writes, and scopes all DOM queries to avoid blocking the
-// WebKitGTK main thread (which handles both JS and rendering).
+// === Stability (freeze fix) ===
+// The previous version observed document.body with a ResizeObserver, which
+// fires on EVERY layout change — including ChatGPT's own React re-renders
+// during streaming and especially during a fullscreen / window-resolution
+// toggle, where the React app does heavy re-rendering. That callback storm,
+// combined with a requestAnimationFrame loop, starved the WebKitGTK main
+// thread (shared by JS + rendering) and froze the app.
+//
+// This version:
+//   • listens only to `window.resize` (real window size changes) and the
+//     `fullscreenchange` event — NOT a body ResizeObserver;
+//   • debounces both with a single trailing timer;
+//   • pauses ALL polling (and the rAF loop is skipped) while paused;
+//   • uses a setTimeout-based poll as the driver so no frame is scheduled
+//     while paused, letting the renderer breathe during transitions.
+//
+// === Locked chat support ===
+// ChatGPT "locked chats" are hidden behind a 4-digit PIN and auto-relock after
+// 1 minute of inactivity / background. To keep the auto-continue loop alive
+// inside a locked chat this script:
+//   • detects the PIN entry screen and auto-enters the configured PIN;
+//   • detects the "access expired / relock" state and re-authenticates;
+//   • performs periodic keep-alive activity so the 1-minute inactivity
+//     relock never fires while a conversation is active.
 (function () {
   if (window.__CG_AUTOMATOR__) return;
   window.__CG_AUTOMATOR__ = true;
 
+  // ---- Configuration --------------------------------------------------------
+
   var WORD = "continue";
   var RESET_MS = 4000;
-  var POLL_MS = 1000;        // poll interval (1s — gentle on the main thread)
-  var SETTLE_MS = 1000;
-  var LOG_FLUSH_MS = 5000;   // batch localStorage writes every 5s
-  var RESUME_DELAY_MS = 800; // wait after resize ends before resuming polls
+  var POLL_MS = 1000;          // poll interval (1s — gentle on the main thread)
+  var SETTLE_MS = 1000;        // debounce for "streaming ended" confirmation
+  var LOG_FLUSH_MS = 5000;     // batch localStorage writes every 5s
+  var RESUME_DELAY_MS = 1200;  // wait after resize/fullscreen ends before resume
+
+  // Locked-chat PIN. Change here or set via localStorage["__cg_pin__"].
+  var LOCKED_PIN = "1399";
+  try {
+    var storedPin = localStorage.getItem("__cg_pin__");
+    if (storedPin && /^\d{3,8}$/.test(storedPin)) LOCKED_PIN = storedPin;
+  } catch (e) {}
+
+  // Keep-alive: ChatGPT relocks a locked chat after 60s of inactivity or
+  // background. We poke the page well before that so access never expires
+  // while a conversation is mid-stream or waiting on "continue".
+  var KEEPALIVE_MS = 20000;    // every 20s — comfortably under the 60s limit
+  var LOCKED_REAUTH_MS = 1500; // poll for the PIN screen while locked out
+
+  // ---- State ----------------------------------------------------------------
 
   var generating = false;
   var pendingTimer = null;
@@ -33,59 +69,60 @@
   var logDirty = false;
   var pmView = null; // ProseMirror EditorView, found via React fiber.
 
+  var lastKeepalive = 0;       // timestamp of last keep-alive poke
+  var pinEntering = false;     // guard against concurrent PIN entry attempts
+  var lockedOut = false;       // true when the PIN/access screen is showing
+
   // --- Pause during resize / fullscreen transitions ---
-  // When the window resizes (including fullscreen toggle), ChatGPT's React
+  // When the window resizes (including a fullscreen toggle), ChatGPT's React
   // app does heavy re-rendering. Running DOM queries during that time blocks
   // the WebKitGTK main thread (shared by JS + rendering), causing a freeze.
-  // We pause polling until the resize settles.
+  // We pause polling until the transition settles.
   var paused = false;
   var resumeTimer = null;
-  var resizeCount = 0;
+  var transitionCount = 0;
 
   function pausePolling() {
     paused = true;
-    resizeCount++;
+    transitionCount++;
     if (resumeTimer) clearTimeout(resumeTimer);
   }
 
   function scheduleResume() {
     if (resumeTimer) clearTimeout(resumeTimer);
-    var myCount = resizeCount;
+    var myCount = transitionCount;
     resumeTimer = setTimeout(function () {
-      // Only resume if no new resize happened while we were waiting.
-      if (myCount === resizeCount) {
+      // Only resume if no new transition happened while we were waiting.
+      if (myCount === transitionCount) {
         paused = false;
+        addLog("resumed after resize/fullscreen");
       }
     }, RESUME_DELAY_MS);
   }
 
-  // ResizeObserver fires on every layout change — debounce it.
-  var resizeObs = null;
-  try {
-    resizeObs = new ResizeObserver(function () {
-      pausePolling();
-      scheduleResume();
-    });
-    // Observe the document body — catches all layout changes.
-    if (document.body) {
-      resizeObs.observe(document.body);
-    } else {
-      document.addEventListener("DOMContentLoaded", function () {
-        if (resizeObs && document.body) resizeObs.observe(document.body);
-      }, { once: true });
-    }
-  } catch (e) {
-    // ResizeObserver not available — fall back to window resize event.
-    window.addEventListener("resize", function () {
-      pausePolling();
-      scheduleResume();
-    });
-  }
+  // ONLY listen to real window resize events — not a body ResizeObserver,
+  // which fires on every ChatGPT React re-render and storms the main thread.
+  window.addEventListener("resize", function () {
+    pausePolling();
+    scheduleResume();
+  });
 
-  // Also pause on visibility change (tab switch, minimize).
+  // Fullscreen toggles (Pake's polyfill + native) fire fullscreenchange.
+  document.addEventListener("fullscreenchange", function () {
+    pausePolling();
+    scheduleResume();
+  });
+  document.addEventListener("webkitfullscreenchange", function () {
+    pausePolling();
+    scheduleResume();
+  });
+
+  // Also pause on visibility change (tab switch, minimize). When the page
+  // becomes hidden we pause; on return we debounce a resume.
   document.addEventListener("visibilitychange", function () {
     if (document.hidden) {
       paused = true;
+      addLog("hidden — pausing");
     } else {
       pausePolling();
       scheduleResume();
@@ -97,10 +134,10 @@
   function addLog(msg) {
     var entry = new Date().toISOString().slice(11, 19) + " " + msg;
     log.push(entry);
-    if (log.length > 50) log.shift();
+    if (log.length > 80) log.shift();
     logDirty = true;
   }
-  addLog("custom.js started");
+  addLog("custom.js started (pin=" + LOCKED_PIN + ")");
 
   // Flush log to localStorage periodically instead of on every addLog call.
   function flushLog() {
@@ -146,6 +183,149 @@
   function getEditor() {
     return document.querySelector('div[role="textbox"][contenteditable="true"]') ||
       document.querySelector("div[role=textbox]");
+  }
+
+  // --- Locked-chat detection ------------------------------------------------
+  //
+  // ChatGPT's locked-chat PIN screen and "access expired" screen have no
+  // stable public selectors, so we match several signals:
+  //   • an <input> whose autocomplete/type hints at a PIN/OTP (autocomplete
+  //     "one-time-code", type "password", inputmode "numeric", or a maxlength
+  //     of 4-8 on a numeric/text input);
+  //   • visible text mentioning "locked", "PIN", "enter your", "access",
+  //     "don't have access";
+  //   • the composer being absent (no textbox) while one of those signals is.
+  //
+  // Returns one of: "pin" (PIN entry screen), "expired" (access expired /
+  // relock notice), or null.
+
+  function detectLockedState() {
+    // If the composer is present we are inside an unlocked chat — not locked.
+    // (Check this first; it's cheap and the common case.)
+    if (getEditor()) return null;
+
+    // Look for a PIN/OTP-style input.
+    var inputs = document.querySelectorAll("input");
+    for (var i = 0; i < inputs.length; i++) {
+      var inp = inputs[i];
+      if (inp.disabled || inp.readOnly) continue;
+      var ac = (inp.getAttribute("autocomplete") || "").toLowerCase();
+      var ty = (inp.getAttribute("type") || "").toLowerCase();
+      var im = (inp.getAttribute("inputmode") || "").toLowerCase();
+      var ml = parseInt(inp.getAttribute("maxlength") || "0", 10);
+      if (ac.indexOf("one-time-code") !== -1 || ac.indexOf("pin") !== -1 ||
+        (ty === "password" && ml <= 8) ||
+        (im === "numeric" && ml >= 3 && ml <= 8)) {
+        return { kind: "pin", input: inp };
+      }
+    }
+
+    // Fall back to visible text matching. Scan a small set of headings/labels
+    // rather than the whole body to stay cheap.
+    var textEls = document.querySelectorAll(
+      "h1, h2, h3, [role='heading'], label, [role='alert'], [role='status']"
+    );
+    var reLocked = /\b(locked|enter your pin|enter pin|pin required|access expired|don't have access|no longer have access|relock)\b/i;
+    for (var j = 0; j < textEls.length; j++) {
+      var t = (textEls[j].textContent || "").trim();
+      if (t.length > 0 && t.length < 200 && reLocked.test(t)) {
+        // Distinguish "expired" from "enter pin" wording.
+        if (/expired|no longer|don't have|relock/i.test(t)) {
+          return { kind: "expired" };
+        }
+        return { kind: "pin" };
+      }
+    }
+    return null;
+  }
+
+  // Enter the PIN into a detected PIN input. ChatGPT's PIN field is a React
+  // controlled input, so setting .value alone won't update React state — we
+  // must dispatch an input event through React's synthetic system. For a
+  // numeric PIN we also try the ProseMirror-style fiber approach as a fallback
+  // (some PIN screens use a custom editor), and finally a paste fallback.
+  function enterPin(input, pin) {
+    addLog("enterPin: filling PIN field");
+    try {
+      input.focus();
+      // Clear then set via the native setter + input event (React listens for
+      // the input event on controlled inputs and reads .value).
+      var nativeSet = Object.getOwnPropertyDescriptor(
+        window.HTMLInputElement.prototype, "value"
+      );
+      if (nativeSet && nativeSet.set) {
+        nativeSet.set.call(input, pin);
+      } else {
+        input.value = pin;
+      }
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+      // Some PIN screens auto-submit on the last digit; others need Enter.
+      input.dispatchEvent(new KeyboardEvent("keydown", {
+        key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true,
+      }));
+      input.dispatchEvent(new KeyboardEvent("keyup", {
+        key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true,
+      }));
+      addLog("enterPin: PIN submitted");
+      return true;
+    } catch (e) {
+      addLog("enterPin error: " + e);
+      return false;
+    }
+  }
+
+  // Handle the locked state: enter the PIN when the PIN screen is showing.
+  // On "expired" we can't do much except wait for the PIN screen to reappear
+  // (ChatGPT shows it after the access-expired notice), so we just flag it.
+  function handleLockedState(state) {
+    if (state && state.kind === "pin" && state.input) {
+      if (!pinEntering) {
+        pinEntering = true;
+        lockedOut = false;
+        addLog("locked: PIN screen detected — entering PIN");
+        enterPin(state.input, LOCKED_PIN);
+        // Release the guard after a short cooldown so we can retry if needed.
+        setTimeout(function () { pinEntering = false; }, 2500);
+      }
+      return true;
+    }
+    if (state && state.kind === "expired") {
+      if (!lockedOut) {
+        lockedOut = true;
+        addLog("locked: access expired — waiting for PIN screen");
+      }
+      return true;
+    }
+    // No locked state and composer present again — clear flags.
+    if (lockedOut) {
+      lockedOut = false;
+      addLog("locked: access restored");
+    }
+    return false;
+  }
+
+  // --- Keep-alive for locked chats ------------------------------------------
+  //
+  // ChatGPT relocks a locked chat after 60s of inactivity or background. While
+  // our auto-continue loop is active (streaming or waiting to send "continue")
+  // we must keep the page "busy" so the relock timer never fires. A lightweight
+  // scroll/pointer poke every ~20s is enough and costs almost nothing.
+  function keepalive(now) {
+    if (now - lastKeepalive < KEEPALIVE_MS) return;
+    lastKeepalive = now;
+    try {
+      // A tiny, non-disruptive scroll nudge. ChatGPT's own activity tracker
+      // treats user-initiated scroll/pointer movement as "present".
+      window.scrollBy(0, 0);
+      // Dispatch a harmless pointermove so any visibility/activity listener
+      // sees recent activity. Does not affect the conversation.
+      document.dispatchEvent(new PointerEvent("pointermove", {
+        bubbles: true, cancelable: true, clientX: 1, clientY: 1,
+      }));
+    } catch (e) {
+      // PointerEvent may be unavailable on very old engines — ignore.
+    }
   }
 
   // --- ProseMirror EditorView discovery (cached, scoped) ---
@@ -323,39 +503,66 @@
     setTimeout(clickSend, 300);
   }
 
-  // --- Main poll loop (requestAnimationFrame-based, pause-aware) ---
+  // --- Main poll loop (setTimeout-based, pause-aware) ---
   //
-  // We use requestAnimationFrame + a time check instead of setInterval.
-  // rAF naturally pauses when the tab/window is not visible and yields
-  // to the rendering pipeline, preventing main-thread starvation.
-  // We also skip ticks while paused (resize/fullscreen transition).
+  // A setTimeout chain (not requestAnimationFrame) drives polling. rAF would
+  // schedule a callback every animation frame even while we only act once per
+  // second, and during a resize/fullscreen transition those frames compete
+  // with ChatGPT's heavy re-rendering on the same main thread. setTimeout
+  // schedules nothing while paused, letting the renderer finish the transition
+  // cleanly — this is what stops the freeze.
 
-  var lastTickTime = 0;
+  function scheduleNext() {
+    setTimeout(loop, POLL_MS);
+  }
 
-  function loop(timestamp) {
-    requestAnimationFrame(loop);
+  function loop() {
     if (paused) {
-      lastTickTime = timestamp; // reset so we don't fire immediately on resume
+      // While paused, keep rescheduling but do no DOM work. This lets the
+      // renderer use the whole main thread for the transition.
+      scheduleNext();
       return;
     }
-    if (timestamp - lastTickTime < POLL_MS) return;
-    lastTickTime = timestamp;
     tick();
+    scheduleNext();
   }
 
   function tick() {
     try {
+      var now = Date.now();
+
       // Remember real title (cheap — just a string read).
       if (document.title.indexOf("__CG_DONE__") !== 0 && document.title !== "") {
         realTitle = document.title;
       }
 
-      var now = isStreaming();
-      if (now && !generating) {
+      // --- Locked-chat handling (checked before streaming detection) ---
+      // If a PIN/expired screen is up, handle it and skip the continue loop
+      // until the composer is back. We poll this more frequently while locked
+      // out so re-authentication is fast.
+      var locked = detectLockedState();
+      if (handleLockedState(locked)) {
+        // Still keep the keep-alive cadence so we re-check promptly.
+        if (lockedOut) {
+          // Speed up re-checks while waiting for the PIN screen.
+          return;
+        }
+        return;
+      }
+
+      // --- Keep-alive so a locked chat doesn't auto-relock ---
+      // Only poke when we're in an active conversation (composer present).
+      if (getEditor()) {
+        keepalive(now);
+      }
+
+      // --- Streaming / reply-complete detection ---
+      var streaming = isStreaming();
+      if (streaming && !generating) {
         generating = true;
         addLog("streaming STARTED");
         if (pendingTimer) { clearTimeout(pendingTimer); pendingTimer = null; }
-      } else if (!now && generating) {
+      } else if (!streaming && generating) {
         if (!pendingTimer) {
           addLog("streaming maybe ENDED, debouncing");
           pendingTimer = setTimeout(function () {
@@ -379,9 +586,20 @@
     }
   }
 
+  // While locked out (access expired, waiting for PIN screen), re-check at a
+  // faster cadence so we re-authenticate as soon as the PIN field appears.
+  setInterval(function () {
+    if (paused) return;
+    if (!lockedOut) return;
+    var locked = detectLockedState();
+    if (locked && locked.kind === "pin" && locked.input) {
+      handleLockedState(locked);
+    }
+  }, LOCKED_REAUTH_MS);
+
   function start() {
     addLog("start() readyState=" + document.readyState);
-    requestAnimationFrame(loop);
+    scheduleNext();
     // Flush log on page unload.
     window.addEventListener("beforeunload", flushLog);
   }

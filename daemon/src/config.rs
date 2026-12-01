@@ -16,6 +16,9 @@ pub struct Config {
     pub focus_settle_ms: u64,
     /// Pause between keystrokes (ms).
     pub key_interval_ms: u64,
+    /// Refocus the ChatGPT window when it loses focus for longer than this
+    /// (ms), to keep a locked chat from background-relocking. 0 disables.
+    pub keep_focus_ms: u64,
     /// Verbose logging to stderr.
     pub verbose: bool,
     /// `--once`: send the word a single time and exit (testing).
@@ -31,6 +34,7 @@ impl Default for Config {
             idle_ms: 3000,
             focus_settle_ms: 120,
             key_interval_ms: 45,
+            keep_focus_ms: 45000,
             verbose: false,
             once: false,
         }
@@ -59,6 +63,7 @@ impl Config {
                 "--idle-ms" => cfg.idle_ms = take_u64(&mut args, "--idle-ms"),
                 "--focus-settle-ms" => cfg.focus_settle_ms = take_u64(&mut args, "--focus-settle-ms"),
                 "--key-interval-ms" => cfg.key_interval_ms = take_u64(&mut args, "--key-interval-ms"),
+                "--keep-focus-ms" => cfg.keep_focus_ms = take_u64(&mut args, "--keep-focus-ms"),
                 other => {
                     eprintln!("chatgpt-continue: unknown argument {other:?} (try --help)");
                     std::process::exit(2);
@@ -107,6 +112,7 @@ fn print_help() {
              --idle-ms <N>          Poll interval, no window (default: 3000)\n\
              --focus-settle-ms <N>  Pause after focus before typing (default: 120)\n\
              --key-interval-ms <N>  Pause between keystrokes (default: 45)\n\
+             --keep-focus-ms <N>    Refocus window after this long unfocused (default: 45000, 0=off)\n\
              --once                 Send the word once to the target window and exit\n\
          -v, --verbose              Verbose logging to stderr\n\
          -V, --version             Print version and exit\n\

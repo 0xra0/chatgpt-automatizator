@@ -97,6 +97,47 @@ pub fn find_window<'a>(clients: &'a [Client], class_sub: &str) -> Option<&'a Cli
         .find(|c| c.class.as_deref().is_some_and(|s| s.contains(class_sub)))
 }
 
+/// Query `j/activewindow` and return the active window's class and address.
+/// Used to detect whether the ChatGPT window is currently focused — when it
+/// loses focus ChatGPT starts the 1-minute background relock timer for locked
+/// chats, so the daemon can refocus it in time to keep access alive.
+pub fn activewindow() -> Result<Option<Client>, String> {
+    let body = request_raw("j/activewindow")?;
+    Ok(parse_activewindow(&body))
+}
+
+/// Parse the body of `j/activewindow` into a `Client` (or `None` when no
+/// window is focused). Separated from `activewindow` so it can be unit-tested
+/// without the socket.
+fn parse_activewindow(body: &str) -> Option<Client> {
+    // `j/activewindow` returns `{"class":"...","title":"...",...}` or an
+    // empty object `{}` when no window is focused.
+    let trimmed = body.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return None;
+    }
+    // Reuse the object scanner: wrap the object so scan_object can find it.
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i] != b'{' {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    match scan_object(bytes, i) {
+        Ok((obj, _)) => Some(parse_one_client(obj)),
+        Err(_) => None,
+    }
+}
+
+/// Focus a window by Hyprland address (e.g. "0x1234abcd"). The address comes
+/// from `j/clients` as a hex string; Hyprland's dispatch expects `address:0x…`.
+pub fn focus_address(addr: &str) -> Result<String, String> {
+    let target = format!("address:{}", addr);
+    dispatch(&format!("hl.dsp.focus({{ window = {:?} }})", target))
+}
+
 /// Hand-rolled parser for the subset of `j/clients` we need. Avoids pulling in
 /// serde for a zero-dependency binary. Tolerant of extra fields.
 fn parse_clients(body: &str) -> Result<Vec<Client>, String> {
@@ -274,5 +315,30 @@ mod tests {
         let body = r#"[{"class":"x","title":"a {b} c","address":"0x1"}]"#;
         let clients = parse_clients(body).unwrap();
         assert_eq!(clients[0].title.as_deref(), Some("a {b} c"));
+    }
+
+    #[test]
+    fn activewindow_empty_when_no_focus() {
+        assert!(parse_activewindow("").is_none());
+        assert!(parse_activewindow("  ").is_none());
+        assert!(parse_activewindow("{}").is_none());
+        assert!(parse_activewindow("  {}  ").is_none());
+    }
+
+    #[test]
+    fn activewindow_parses_focused_client() {
+        let body = r#"{"class":"chatgpt","title":"__CG_DONE__7","address":"0xdead","workspace":{"id":1}}"#;
+        let aw = parse_activewindow(body).expect("a focused client");
+        assert_eq!(aw.class.as_deref(), Some("chatgpt"));
+        assert_eq!(aw.title.as_deref(), Some("__CG_DONE__7"));
+        assert_eq!(aw.address.as_deref(), Some("0xdead"));
+    }
+
+    #[test]
+    fn activewindow_parses_a_different_focused_client() {
+        // When another app is focused, class differs from the chatgpt target.
+        let body = r#"{"class":"foot","title":"sh","address":"0x1"}"#;
+        let aw = parse_activewindow(body).expect("a focused client");
+        assert_eq!(aw.class.as_deref(), Some("foot"));
     }
 }

@@ -13,7 +13,7 @@ set -euo pipefail
 
 PREFIX="${PREFIX:-/usr}"
 DATA_DIR="${DATA_DIR:-/usr/lib/pake-chatgpt}"
-PAKE_SRC="${PAKE_SRC:-/mnt/sata/Pake}"
+PAKE_SRC="${PAKE_SRC:-/mnt/sata/projects/Pake}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT="$(cd "$HERE/.." && pwd)"
 

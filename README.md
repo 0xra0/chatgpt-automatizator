@@ -48,12 +48,17 @@ transaction that updates internal state and enables the Send button.
 
 ### `custom.js` (injected into the webview)
 
-1. Polls the DOM every 600 ms for ChatGPT's **Stop** button (shown while streaming).
+1. Polls the DOM every 1 s for ChatGPT's **Stop** button (shown while streaming).
 2. When it disappears (debounced 1 s), the reply is done.
 3. Finds the ProseMirror `EditorView` via the React fiber tree.
 4. Clears the composer and inserts `"continue"` via `view.dispatch(tr.insertText(…))`.
 5. Clicks the **Send** button.
 6. Sets `document.title = "__CG_DONE__<N>"` as a signal for the external daemon.
+
+It also handles **locked chats** (auto-enters the PIN, recovers from access
+expiry, and keeps the chat alive so the 1-minute relock never fires) and
+**pauses all DOM work during window resize / fullscreen transitions** so the
+WebKitGTK main thread doesn't freeze. See the sections below.
 
 ### `chatgpt-continue` daemon (optional, Rust)
 
@@ -116,8 +121,9 @@ This will:
 **Default:** installs to `~/.local` (no root needed).
 **System-wide:** `sudo PREFIX=/usr bash scripts/install.sh`
 
-> **Note:** `install.sh` expects the Pake source tree at `/mnt/sata/Pake` by
-> default. Override with `PAKE_SRC=/path/to/Pake bash scripts/install.sh`.
+> **Note:** `install.sh` expects the Pake source tree at
+> `/mnt/sata/projects/Pake` by default. Override with
+> `PAKE_SRC=/path/to/Pake bash scripts/install.sh`.
 
 ### Option B — manual install
 
@@ -192,6 +198,7 @@ OPTIONS:
     --word <STR>           Word to send (default: continue)
     --poll-ms <N>          Title poll interval, window present (default: 1000)
     --idle-ms <N>          Poll interval, no window (default: 3000)
+    --keep-focus-ms <N>    Refocus window after this long unfocused (default: 45000, 0=off)
     --once                 Send the word once and exit (testing)
 -v, --verbose              Verbose logging to stderr
 -V, --version              Print version and exit
@@ -225,6 +232,70 @@ triggers from transient DOM reshuffles.
 
 ---
 
+## Locked chat support
+
+ChatGPT [locked chats](https://help.openai.com/en/articles/20001411-using-locked-chats-in-chatgpt)
+are hidden behind a 4-digit PIN and **auto-relock after 1 minute** of
+inactivity or background. That timeout would kick the auto-continue loop out
+of a locked chat mid-conversation. `custom.js` handles this so `continue`
+keeps flowing inside a locked chat:
+
+1. **Auto PIN entry** — when the PIN screen appears (detected via PIN/OTP-style
+   `<input>` fields or "locked / enter your pin" text), the script fills the
+   configured PIN and submits it, so access is restored automatically.
+2. **Access-expired recovery** — when ChatGPT shows the "access expired / you
+   don't have access" notice, the script flags the state and polls at a faster
+cadence (every 1.5 s) for the PIN screen to reappear, then re-authenticates.
+3. **Keep-alive (in-webview)** — while inside an unlocked locked chat, the
+   script pokes the page every ~20 s (a scroll/pointer nudge) so ChatGPT's
+   inactivity tracker never trips the 60 s relock. The auto-continue loop
+   therefore never gets ejected for being "away".
+4. **Keep-focus (daemon)** — ChatGPT also relocks after 1 minute in the
+   background (window unfocused/minimized). The `chatgpt-continue` daemon
+   refocuses the ChatGPT window after `--keep-focus-ms` (default 45 s) of being
+   unfocused, so the background-relock timer never completes. Disable with
+   `--keep-focus-ms 0`.
+
+### Setting your PIN
+
+The default PIN is `1399`. Change it in one of two ways:
+
+```javascript
+// In pake-runtime/custom.js:
+var LOCKED_PIN = "1399"; // your 4-digit PIN
+```
+
+or at runtime from the webview DevTools console (persists in `localStorage`):
+
+```javascript
+localStorage.setItem("__cg_pin__", "1399")
+```
+
+> The PIN is only entered into ChatGPT's own PIN field — it is never sent
+> anywhere else or logged.
+
+---
+
+## Stability (no freeze on resize / fullscreen)
+
+The WebKitGTK webview shares one main thread between JavaScript and rendering.
+Earlier versions froze when toggling the window to fullscreen or changing its
+resolution, because a `ResizeObserver` on `document.body` fired on **every**
+ChatGPT React re-render (not just real resizes) and stormed the main thread
+alongside a `requestAnimationFrame` poll loop.
+
+The fix:
+
+- listens only to `window.resize` (real window size changes) and the
+  `fullscreenchange` event — **not** a body `ResizeObserver`;
+- debounces both with a single trailing timer;
+- drives polling with a `setTimeout` chain (not `requestAnimationFrame`) so
+  **no** callback is scheduled while paused, letting the renderer finish the
+  transition on its own;
+- pauses all DOM work during the transition and resumes only after it settles.
+
+---
+
 ## Troubleshooting
 
 - **Auto-continue doesn't fire** — make sure you're running the patched Pake
@@ -249,6 +320,18 @@ triggers from transient DOM reshuffles.
 - **Send button not found** — this means the ProseMirror `EditorView` wasn't
   found via the fiber tree. ChatGPT may have updated their React component
   structure. Check the debug log for `"ERROR: no PMView found"`.
+
+- **Locked chat keeps relocking / continue stops** — the keep-alive poke runs
+  every ~20 s while the composer is present. If ChatGPT changed their
+  inactivity detection, raise the cadence by lowering `KEEPALIVE_MS` in
+  `custom.js`. If the PIN screen isn't detected, check the debug log for
+  `"locked: PIN screen detected"`; ChatGPT may have changed the PIN input's
+  attributes — extend the match in `detectLockedState()`.
+
+- **App freezes on fullscreen / resize** — this was fixed by dropping the body
+  `ResizeObserver` and pausing polling during transitions. If it recurs, check
+  the debug log for `"resumed after resize/fullscreen"` entries and confirm no
+  other injected script is observing `document.body` layout.
 
 ---
 
