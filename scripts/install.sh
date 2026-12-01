@@ -33,6 +33,7 @@ install -m 0644 "$PROJECT/pake-runtime/app.json"    "$DATA_DIR/pake-runtime/app.
 install -m 0644 "$PROJECT/pake-runtime/custom.js"   "$DATA_DIR/pake-runtime/custom.js"
 
 echo "==> Installing binaries to $PREFIX/bin"
+install -d "$PREFIX/bin"
 install -m 0755 "$PAKE_SRC/src-tauri/target/release/pake"        "$PREFIX/bin/chatgpt"
 install -m 0755 "$PROJECT/daemon/target/release/chatgpt-continue" "$PREFIX/bin/chatgpt-continue"
 

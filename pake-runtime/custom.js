@@ -219,6 +219,21 @@
     // (Check this first; it's cheap and the common case.)
     if (getEditor()) return null;
 
+    // Check for a "too many attempts / try again later" lockout notice FIRST,
+    // before looking for a PIN input. ChatGPT shows this notice on the same
+    // screen as the PIN field, so if we checked the input first we'd keep
+    // trying to enter the PIN and make the lockout worse.
+    var textEls = document.querySelectorAll(
+      "h1, h2, h3, [role='heading'], label, [role='alert'], [role='status']"
+    );
+    for (var j = 0; j < textEls.length; j++) {
+      var t = (textEls[j].textContent || "").trim();
+      if (t.length === 0 || t.length > 200) continue;
+      if (/too many|try again later|temporarily disabled|locked out/i.test(t)) {
+        return { kind: "locked_out" };
+      }
+    }
+
     // Look for a PIN/OTP-style input.
     var inputs = document.querySelectorAll("input");
     for (var i = 0; i < inputs.length; i++) {
@@ -239,20 +254,12 @@
       }
     }
 
-    // Fall back to visible text matching. Scan a small set of headings/labels
-    // rather than the whole body to stay cheap.
-    var textEls = document.querySelectorAll(
-      "h1, h2, h3, [role='heading'], label, [role='alert'], [role='status']"
-    );
-    for (var j = 0; j < textEls.length; j++) {
-      var t = (textEls[j].textContent || "").trim();
-      if (t.length === 0 || t.length > 200) continue;
-      // "too many attempts / try again later" — ChatGPT locked us out. STOP.
-      if (/too many|try again later|temporarily disabled|locked out/i.test(t)) {
-        return { kind: "locked_out" };
-      }
-      if (/\b(locked|enter your pin|enter pin|pin required|access expired|don't have access|no longer have access|relock)\b/i.test(t)) {
-        if (/expired|no longer|don't have|relock/i.test(t)) {
+    // Fall back to visible text matching for other locked/expired wording.
+    for (var k = 0; k < textEls.length; k++) {
+      var tk = (textEls[k].textContent || "").trim();
+      if (tk.length === 0 || tk.length > 200) continue;
+      if (/\b(locked|enter your pin|enter pin|pin required|access expired|don't have access|no longer have access|relock)\b/i.test(tk)) {
+        if (/expired|no longer|don't have|relock/i.test(tk)) {
           return { kind: "expired" };
         }
         return { kind: "pin" };
