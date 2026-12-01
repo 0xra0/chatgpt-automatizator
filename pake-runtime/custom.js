@@ -7,14 +7,19 @@
 // The EditorView is found by traversing the React fiber tree to locate
 // props.composerController.view — the only reliable way to update ProseMirror's
 // internal state in WebKitGTK (synthetic events and execCommand don't work).
+//
+// Performance: all DOM queries are scoped, the fiber search is cached, and
+// localStorage writes are batched (not on every poll) to avoid blocking the
+// main thread and freezing the UI.
 (function () {
   if (window.__CG_AUTOMATOR__) return;
   window.__CG_AUTOMATOR__ = true;
 
   var WORD = "continue";
   var RESET_MS = 4000;
-  var POLL_MS = 600;
+  var POLL_MS = 800;       // slightly slower to reduce CPU
   var SETTLE_MS = 1000;
+  var LOG_FLUSH_MS = 5000; // batch localStorage writes every 5s
 
   var generating = false;
   var pendingTimer = null;
@@ -22,30 +27,46 @@
   var doneCount = 0;
   var realTitle = document.title || "";
   var log = [];
+  var logDirty = false;
   var pmView = null; // ProseMirror EditorView, found via React fiber.
+
+  // --- Logging (batched to avoid blocking the main thread) ---
 
   function addLog(msg) {
     var entry = new Date().toISOString().slice(11, 19) + " " + msg;
     log.push(entry);
     if (log.length > 50) log.shift();
-    try { localStorage.setItem("__cg_log__", JSON.stringify(log)); } catch (e) {}
+    logDirty = true;
   }
   addLog("custom.js started");
+
+  // Flush log to localStorage periodically instead of on every addLog call.
+  function flushLog() {
+    if (logDirty) {
+      logDirty = false;
+      try { localStorage.setItem("__cg_log__", JSON.stringify(log)); } catch (e) {}
+    }
+  }
+  setInterval(flushLog, LOG_FLUSH_MS);
+
+  // --- Title management ---
 
   function restoreTitle() {
     if (document.title.indexOf("__CG_DONE__") === 0) {
       document.title = realTitle || "ChatGPT";
     }
   }
-  function rememberRealTitle() {
-    if (document.title.indexOf("__CG_DONE__") !== 0 && document.title !== "") {
-      realTitle = document.title;
-    }
+
+  // --- Streaming detection (scoped DOM query) ---
+
+  // Cache the composer form scope so we don't query the whole document.
+  function getComposerScope() {
+    return document.querySelector("form[data-chatgpt-composer]") ||
+      document.querySelector("main") || document;
   }
 
   function isStreaming() {
-    var root = document.querySelector("form[data-chatgpt-composer]") ||
-      document.querySelector("main") || document;
+    var root = getComposerScope();
     var buttons = root.querySelectorAll("button[aria-label]");
     for (var i = 0; i < buttons.length; i++) {
       var label = (buttons[i].getAttribute("aria-label") || "").trim().toLowerCase();
@@ -66,8 +87,8 @@
       document.querySelector("div[role=textbox]");
   }
 
-  // Find the ProseMirror EditorView by traversing the React fiber tree.
-  // It's stored at props.composerController.view on a component near the editor.
+  // --- ProseMirror EditorView discovery (cached, scoped) ---
+
   function findPMView() {
     // Check cache — make sure the view's DOM is still connected.
     if (pmView && pmView.state && pmView.dom && document.contains(pmView.dom)) {
@@ -79,7 +100,7 @@
       var view = null;
       var visited = 0;
       function dfs(node, depth) {
-        if (!node || depth > 30 || visited > 500) return false;
+        if (!node || depth > 30 || visited > 300) return false;
         visited++;
         if (node.memoizedProps && node.memoizedProps.composerController &&
           node.memoizedProps.composerController.view &&
@@ -129,8 +150,14 @@
       return view;
     }
 
-    // Try specific elements first, then fallback to all.
-    var selectors = ["div[contenteditable=true]", "div[role=textbox]", "form", "div.prose", "div[class*='composer']"];
+    // Try specific elements only — avoid scanning ALL DOM elements.
+    // The editor's closest ancestors always have React fibers.
+    var selectors = [
+      "div[contenteditable=true]",
+      "div[role=textbox]",
+      "form[data-chatgpt-composer]",
+      "div[class*='composer']"
+    ];
     var found = null;
     for (var si = 0; si < selectors.length && !found; si++) {
       var els = document.querySelectorAll(selectors[si]);
@@ -138,18 +165,6 @@
         for (var k in els[i]) {
           if (k.indexOf("__reactFiber") === 0) {
             found = findViewFromFiber(els[i][k]);
-            if (found) break;
-          }
-        }
-      }
-    }
-    // Fallback: search ALL elements
-    if (!found) {
-      var all = document.querySelectorAll("*");
-      for (var i2 = 0; i2 < all.length && !found; i2++) {
-        for (var k2 in all[i2]) {
-          if (k2.indexOf("__reactFiber") === 0) {
-            found = findViewFromFiber(all[i2][k2]);
             if (found) break;
           }
         }
@@ -163,9 +178,8 @@
     return found;
   }
 
-  // Insert text into ProseMirror via its EditorView API.
-  // This creates a proper transaction that updates ProseMirror's state,
-  // which triggers the Send button to enable.
+  // --- Text insertion via ProseMirror API ---
+
   function insertText(text) {
     var view = findPMView();
     if (!view) {
@@ -175,7 +189,6 @@
 
     // Clear existing content: select all, then delete.
     var state = view.state;
-    // Select all text.
     var tr = state.tr.setSelection(
       state.selection.constructor.create(
         state.doc,
@@ -184,18 +197,16 @@
       )
     );
     view.dispatch(tr);
-    // Delete the selection.
     view.dispatch(view.state.tr.deleteSelection());
-    // Insert the text at the cursor.
     view.dispatch(view.state.tr.insertText(text));
-    // Focus the editor.
     view.focus();
 
     addLog("insertText via PM API, text: " + view.state.doc.textContent.slice(0, 30));
     return true;
   }
 
-  // Click the Send button, with retries.
+  // --- Send button click (limited retries) ---
+
   function clickSend() {
     addLog("clickSend called");
     var attempts = 0;
@@ -204,26 +215,28 @@
       var btn = document.querySelector('button[type="submit"][aria-label="Send"]') ||
         document.querySelector('button[aria-label="Send"]');
       if (!btn) {
-        var submits = document.querySelectorAll('button[type="submit"]');
-        for (var i = 0; i < submits.length; i++) {
-          if (!submits[i].disabled) { btn = submits[i]; break; }
-        }
+        var submits = document.querySelector('button[type="submit"]:not([disabled])');
+        btn = submits;
       }
       if (btn && !btn.disabled) {
         btn.click();
         addLog("Send CLICKED (attempt #" + attempts + ")");
-      } else if (attempts < 20) {
-        setTimeout(tryClick, 150);
+      } else if (attempts < 10) {
+        setTimeout(tryClick, 200);
       } else {
-        addLog("WARN: no send btn after 20 tries");
+        addLog("WARN: no send btn after 10 tries");
       }
     }
     tryClick();
   }
 
+  // --- Reply completion signal ---
+
   function signalDone() {
     doneCount++;
-    rememberRealTitle();
+    if (document.title.indexOf("__CG_DONE__") !== 0 && document.title !== "") {
+      realTitle = document.title;
+    }
     document.title = "__CG_DONE__" + doneCount;
     addLog("signalDone #" + doneCount);
     if (resetTimer) clearTimeout(resetTimer);
@@ -238,7 +251,6 @@
     var ok = insertText(WORD);
     if (!ok) {
       addLog("insertText failed, trying paste fallback");
-      // Fallback: paste method
       var editor = getEditor();
       if (editor) {
         editor.focus();
@@ -255,9 +267,15 @@
     setTimeout(clickSend, 300);
   }
 
+  // --- Main poll loop ---
+
   function tick() {
     try {
-      rememberRealTitle();
+      // Remember real title (cheap — just a string read).
+      if (document.title.indexOf("__CG_DONE__") !== 0 && document.title !== "") {
+        realTitle = document.title;
+      }
+
       var now = isStreaming();
       if (now && !generating) {
         generating = true;
@@ -284,6 +302,8 @@
   function start() {
     addLog("start() readyState=" + document.readyState);
     setInterval(tick, POLL_MS);
+    // Flush log on page unload.
+    window.addEventListener("beforeunload", flushLog);
   }
 
   if (document.readyState === "loading") {
