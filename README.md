@@ -4,51 +4,57 @@ Automatically sends **"continue"** to ChatGPT after each reply, so long
 conversations keep going without manual intervention. Built for a **Pake**-based
 ChatGPT desktop app running on **Hyprland** (Wayland).
 
-```
-┌──────────────┐   document.title    ┌─────────────────────┐   send_shortcut   ┌──────────┐
-│  ChatGPT     │ ── "__CG_DONE__N" ─▶│  Pake window title  │ ── poll (hyprctl)─▶│  daemon  │
-│  (webview)   │   custom.js sets it │  (Linux title sync) │                   │ (Rust)   │
-└──────────────┘                     └─────────────────────┘                   └────┬─────┘
-       ▲                                                                           │
-       │  types "continue" + Enter via Hyprland IPC (send_shortcut)                │
-       └───────────────────────────────────────────────────────────────────────────┘
-```
-
 ## How it works
 
-1. **`custom.js`** (injected into the ChatGPT webview by Pake's runtime-template
-   feature) watches the DOM for the "stop generating" button. When that button
-   disappears, a reply just finished. It stamps `document.title` with a sentinel
-   `__CG_DONE__<N>` (a monotonic counter so repeats are distinguishable).
+```
+┌──────────────┐   stop button        ┌─────────────────────┐
+│  ChatGPT     │ ── disappears ──────▶│  custom.js          │
+│  (webview)   │   (reply finished)   │  (injected by Pake) │
+└──────────────┘                      └──────────┬──────────┘
+       ▲                                         │
+       │  1. types "continue" via execCommand    │
+       │  2. clicks the Send button              │
+       │  3. sets document.title sentinel        │
+       └─────────────────────────────────────────┘
+                                                 │
+                                    ┌────────────▼────────────┐
+                                    │  daemon (optional)      │
+                                    │  monitors title via     │
+                                    │  Hyprland IPC, logs     │
+                                    └─────────────────────────┘
+```
 
-2. **Pake** propagates `document.title` → the native GTK window title. (Stock
-   Pake only did this on macOS; this repo's build adds the Linux path — one
-   `window.set_title()` call.)
+**`custom.js`** (injected into the ChatGPT webview by Pake's runtime-template
+feature) does all the work:
+1. Polls the DOM for ChatGPT's "Stop" button (shown while streaming).
+2. When it disappears, the reply is done.
+3. Types `"continue"` into the ProseMirror editor via `document.execCommand`.
+4. Clicks the Send button.
+5. Sets `document.title = "__CG_DONE__<N>"` as a signal (for logging/monitoring).
 
-3. **`chatgpt-continue`** (the Rust daemon) polls Hyprland's `j/clients` IPC
-   every second, reads the ChatGPT window's title, and when it sees a new
-   sentinel it focuses the window and types `continue` + Enter via Hyprland's
-   `send_shortcut` dispatcher. Then it waits for the *next* sentinel.
+The typing and submission happen **in-page** because Hyprland's `send_shortcut`
+cannot reliably trigger form submission in ProseMirror (Enter is intercepted as
+a newline, not a submit).
 
-The daemon is a **single 330 KB static-ish binary, zero runtime dependencies**,
-no crates — it talks to Hyprland's Unix socket by hand and logs to stderr. It
-idles at a fraction of a megabyte of RSS.
+The **daemon** (`chatgpt-continue`) is an optional monitor that watches the
+window title via Hyprland IPC and logs when replies complete. It does **not**
+type — custom.js handles that.
 
 ## Layout
 
 ```
 chatgpt-automatizator/
-├── daemon/                     # the Rust daemon (chatgpt-continue)
+├── daemon/                     # optional Rust monitor (chatgpt-continue)
 │   ├── Cargo.toml
 │   └── src/
-│       ├── main.rs             # poll loop + typing logic
+│       ├── main.rs             # poll loop + logging
 │       ├── config.rs           # CLI parsing (zero-dep)
 │       ├── hypr.rs             # Hyprland IPC client + JSON parser (zero-dep)
 │       └── log.rs              # stderr logger (zero-dep)
 ├── pake-runtime/               # files Pake loads next to the chatgpt binary
 │   ├── pake.json               # window config (URL, size, etc.)
 │   ├── app.json                # Tauri identifier / productName
-│   └── custom.js               # the reply-completion detector
+│   └── custom.js               # the reply-completion detector + auto-sender
 ├── scripts/
 │   └── install.sh              # build + install everything
 └── README.md
@@ -56,95 +62,60 @@ chatgpt-automatizator/
 
 ## Requirements
 
-- **Hyprland** (Wayland compositor) — the daemon uses its IPC socket.
-- **Pake** built from `/mnt/sata/Pake` with the `runtime-template` feature
-  (already done by `install.sh`).
-- The ChatGPT desktop app launched from the Pake binary (so `custom.js` is
-  injected and the window class is `chatgpt`).
+- **Hyprland** (Wayland compositor).
+- **Pake** built with the `runtime-template` feature (done by `install.sh`).
+- Pake patched to propagate `document.title` → native window title on Linux
+  (stock Pake only did this on macOS; `install.sh` builds the patched version).
 
 ## Install
 
 ```bash
-# Builds both the daemon and Pake, installs to ~/.local by default.
-# Needs no root. Set PREFIX=/usr for a system install (requires sudo).
 bash scripts/install.sh
+# Default: installs to ~/.local (no root needed)
+# For system install: sudo PREFIX=/usr bash scripts/install.sh
 ```
-
-This installs:
-- `chatgpt` — the Pake binary (with runtime-template + Linux title sync)
-- `chatgpt-continue` — the daemon
-- `pake-runtime/{pake.json,app.json,custom.js}` — the runtime override dir
-- `~/.config/hypr/chatgpt-continue.conf` — an `exec-once` autostart entry
 
 ## Usage
 
+Just launch ChatGPT and start a conversation. After each ChatGPT reply, the
+custom.js automatically types and sends "continue". The loop continues
+indefinitely.
+
 ```bash
-# Start the daemon (foreground, verbose for testing):
+# Optional: run the monitor daemon for logging
 chatgpt-continue --verbose
-
-# Or let Hyprland autostart it (added by install.sh):
-#   ~/.config/hypr/chatgpt-continue.conf  →  exec-once = chatgpt-continue
-
-# Send "continue" once to the ChatGPT window and exit (typing test):
-chatgpt-continue --once
-
-# Customise:
-chatgpt-continue --word "keep going" --poll-ms 500 --window-class chatgpt
 ```
 
-### Options
+### Customising the word
 
-| flag | default | meaning |
-|---|---|---|
-| `--window-class <STR>` | `chatgpt` | Hyprland window class substring to target |
-| `--word <STR>` | `continue` | text to type after each reply |
-| `--poll-ms <N>` | `1000` | title poll interval (window present) |
-| `--idle-ms <N>` | `3000` | poll interval (no target window) |
-| `--focus-settle-ms <N>` | `120` | pause after focusing before typing |
-| `--key-interval-ms <N>` | `45` | pause between keystrokes |
-| `--once` | — | type the word once, then exit |
-| `-v, --verbose` | off | debug logging to stderr |
+Edit `pake-runtime/custom.js` and change the `WORD` variable:
+
+```javascript
+var WORD = "continue"; // change to "keep going", "next", etc.
+```
+
+Then restart ChatGPT.
 
 ## How `custom.js` detects a completed reply
 
-ChatGPT shows a **"stop generating"** control while it is streaming a reply.
-The script polls for that control; when it transitions from present → absent,
-the reply is done. It then writes `document.title = "__CG_DONE__" + counter`.
+ChatGPT shows a **"Stop"** button (aria-label="Stop") while streaming a reply.
+The script polls for it; when it transitions from present → absent, the reply
+is done. It then types "continue" and clicks Send.
 
-It also:
-- ignores the very first completion on a fresh page load (so it doesn't fire
-  on an already-finished conversation you just opened),
-- debounces so a single reply fires exactly one sentinel,
-- restores the real conversation title shortly after, so the title bar stays
-  readable.
-
-## Memory footprint
-
-The daemon is built `--release` with no allocator crates and no logging
-framework. Typical RSS while idling:
-
-```
-$ ps -o rss,comm -p $(pidof chatgpt-continue)
-  RSS COMMAND
-  768 chatgpt-continue   # ~0.75 MB
-```
-
-It sleeps between polls (no busy loop), so CPU is effectively zero between
-replies.
+Detection is robust across locales (matches "Stop", "停止", "Durdur", "Arrêter",
+"Detener", "Parar", "Stopp") and debounces to avoid false triggers from
+transient DOM reshuffles.
 
 ## Troubleshooting
 
-- **"no Hyprland socket found"** — `XDG_RUNTIME_DIR/hypr/<instance>/.socket.sock`
-  must exist. Run the daemon inside a Hyprland session.
-- **Window not found** — check `hyprctl clients -j | grep class`. The default
-  target is class `chatgpt`; override with `--window-class`.
-- **Title never changes** — you need the patched Pake build (Linux title sync).
-  `install.sh` builds it; if you used a stock Pake, document.title won't reach
-  the window title. Verify with `hyprctl clients -j | jq '.[]|select(.class=="chatgpt")|.title'`.
-- **Keys don't reach the composer** — the daemon focuses the window first, then
-  sends keys. Make sure no other window steals focus during the
-  `--focus-settle-ms` window. ChatGPT must be logged in with the composer
-  visible.
+- **Auto-continue doesn't fire** — make sure you're running the patched Pake
+  binary (with runtime-template). Check: `strings $(which chatgpt) | grep pake-runtime`.
+- **Want to verify detection** — run `chatgpt-continue --verbose` and watch for
+  `__CG_DONE__<N>` in the log. Or check the window title:
+  `hyprctl clients -j | python3 -c "import sys,json;[print(w['title']) for w in json.load(sys.stdin) if 'chatgpt' in w['class']]"`
+- **Keys don't reach the composer** — custom.js types via `execCommand` and
+  clicks the Send button directly, so this shouldn't be an issue. If it is,
+  the webview may be blocking `execCommand` — check the JS console.
 
 ## License
 

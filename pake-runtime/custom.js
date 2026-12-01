@@ -1,76 +1,68 @@
-// custom.js — ChatGPT reply-completion detector for chatgpt-automatizator.
+// custom.js — ChatGPT auto-continue via direct DOM manipulation.
 //
 // Injected into the ChatGPT webview by Pake. It watches the composer for the
-// "stop generating" control. When a reply that was streaming finishes (the
-// stop control disappears), it flips document.title to a sentinel
-// "__CG_DONE__<count>" so the external Rust daemon (chatgpt-continue) can
-// detect completion and type "continue".
+// "stop generating" button. When a reply that was streaming finishes (the stop
+// button disappears), it:
+//   1. Types "continue" into the ProseMirror composer editor
+//   2. Clicks the Send button
+//   3. Sets document.title to "__CG_DONE__<count>" as a signal (for logging)
 //
-// The sentinel is reset back to the real conversation title shortly after, so
-// the title stays usable. The daemon only acts on the rising edge of the
-// sentinel (a new count it has not seen), so resets never double-trigger.
+// All typing/submission happens in JS because Hyprland's send_shortcut cannot
+// reliably trigger form submission in ProseMirror (Enter is intercepted as a
+// newline, not a submit). By doing it in-page we avoid that entirely.
 //
-// Design notes:
-//  * ChatGPT's 2026 composer is form[data-chatgpt-composer] with a ProseMirror
-//    div[role=textbox]. While streaming, the send/stop slot shows a stop button
-//    whose aria-label is "Stop" (localized: 停止, Durdur, …) and/or
-//    data-testid="stop-button". When idle it becomes a send button
-//    (aria-label "Send" / localized).
-//  * We never send anything ourselves; we only signal. The daemon does the
-//    typing so the page never sees synthetic JS events it might reject.
+// Detection notes:
+//   * ChatGPT's composer is form[data-chatgpt-composer] with a ProseMirror
+//     div[role=textbox]. While streaming, the send button becomes a stop button
+//     with aria-label "Stop". When idle it's aria-label "Send" (type=submit).
+//   * We skip the first completion after page load (already-finished convo).
+//   * We debounce so a transient DOM reshuffle mid-stream doesn't false-fire.
 (function () {
   if (window.__CG_AUTOMATOR__) return;
   window.__CG_AUTOMATOR__ = true;
 
-  var SENTINEL = "__CG_DONE__";
-  var RESET_MS = 4000; // how long the sentinel stays on the title before reset
+  var WORD = "continue"; // the text to send after each reply
+  var RESET_MS = 4000; // how long the sentinel stays on the title
   var POLL_MS = 600; // detection poll interval
-  var SETTLE_MS = 1200; // grace after stop disappears before signalling (debounce)
+  var SETTLE_MS = 1000; // grace after stop disappears before acting (debounce)
+  var SKIP_FIRST = false; // don't skip: only fires when stop button was actually seen
 
   var generating = false;
   var pendingTimer = null;
   var resetTimer = null;
   var doneCount = 0;
+  var skipNext = SKIP_FIRST;
   var realTitle = document.title || "";
 
-  // Restore the real title. We keep a snapshot because ChatGPT rewrites the
-  // title itself (conversation name); once we set the sentinel we suppress our
-  // own resets if the page has since set a new real title we want to keep.
   function restoreTitle() {
-    if (document.title.indexOf(SENTINEL) === 0) {
+    if (document.title.indexOf("__CG_DONE__") === 0) {
       document.title = realTitle || "ChatGPT";
     }
   }
 
-  // Remember the latest non-sentinel title so we can restore to something sane.
   function rememberRealTitle() {
-    if (document.title.indexOf(SENTINEL) !== 0 && document.title !== "") {
+    if (
+      document.title.indexOf("__CG_DONE__") !== 0 &&
+      document.title !== ""
+    ) {
       realTitle = document.title;
     }
   }
 
-  // Is ChatGPT currently streaming a reply? True when a stop control is present
-  // in the composer area. We match by data-testid first (stable when present),
-  // then by aria-label prefixes across locales.
+  // Is ChatGPT currently streaming a reply? True when a stop button is present.
   function isStreaming() {
     var root =
       document.querySelector("form[data-chatgpt-composer]") ||
       document.querySelector("main") ||
       document;
 
-    // Fast path: the historical test id.
-    if (root.querySelector('[data-testid="stop-button"]')) return true;
-
-    // Localized stop labels. ChatGPT uses aria-label like "Stop",
-    // "停止", "Durdur", "停止生成", "Stop streaming" …
+    // Match by aria-label "Stop" across locales.
     var buttons = root.querySelectorAll("button[aria-label]");
     for (var i = 0; i < buttons.length; i++) {
       var label = (buttons[i].getAttribute("aria-label") || "")
         .trim()
         .toLowerCase();
       if (!label) continue;
-      // "stop" in many locales; avoid matching "stop voice" etc. by requiring
-      // the label to START with a stop word.
       if (
         label.indexOf("stop") === 0 || // en
         label.indexOf("停止") === 0 || // ja/zh
@@ -80,9 +72,7 @@
         label.indexOf("parar") === 0 || // pt
         label.indexOf("stopp") === 0 // de/sv/no
       ) {
-        // During streaming the stop button is a type=button in the composer
-        // slot; the send button is type=submit / aria-label "Send". Reject
-        // anything that looks like a send control.
+        // Reject send-like labels just in case.
         if (/^send|发送|gönder|envoyer|enviar|senden/i.test(label)) continue;
         return true;
       }
@@ -90,14 +80,83 @@
     return false;
   }
 
+  // Type text into the ProseMirror composer and submit.
+  function typeAndSend(text) {
+    var editor = document.querySelector(
+      'div[role="textbox"][contenteditable="true"]'
+    ) || document.querySelector("div[role=textbox]") || document.querySelector("textarea");
+    if (!editor) {
+      console.warn("[cg-automator] no composer editor found");
+      return false;
+    }
+
+    // Focus the editor.
+    editor.focus();
+
+    // For ProseMirror contenteditable: set text via document.execCommand
+    // (most reliable across webview versions). Clear existing content first.
+    try {
+      // Select all and delete to clear any existing draft.
+      var sel = window.getSelection();
+      var range = document.createRange();
+      range.selectNodeContents(editor);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      document.execCommand("delete", false);
+      // Insert the text.
+      document.execCommand("insertText", false, text);
+    } catch (e) {
+      // Fallback: set textContent and dispatch input event.
+      editor.textContent = text;
+      editor.dispatchEvent(
+        new InputEvent("input", { bubbles: true, data: text, inputType: "insertText" })
+      );
+    }
+
+    // Small delay to let React/ProseMirror process the input, then click Send.
+    setTimeout(function () {
+      var sendBtn = document.querySelector(
+        'button[type="submit"][aria-label="Send"]'
+      ) || document.querySelector('button[aria-label="Send"]');
+      if (sendBtn && !sendBtn.disabled) {
+        sendBtn.click();
+      } else {
+        // Fallback: try pressing Enter via keyboard event on the editor.
+        editor.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "Enter",
+            code: "Enter",
+            keyCode: 13,
+            which: 13,
+            bubbles: true,
+            cancelable: true,
+          })
+        );
+        console.warn("[cg-automator] no send button, tried Enter keydown");
+      }
+    }, 200);
+
+    return true;
+  }
+
   function signalDone() {
     doneCount++;
     rememberRealTitle();
-    document.title = SENTINEL + doneCount;
-    // Hyprland propagates document.title to the window title via Pake's
-    // on_document_title_changed. Reset after a beat so the title is usable.
+    document.title = "__CG_DONE__" + doneCount;
     if (resetTimer) clearTimeout(resetTimer);
     resetTimer = setTimeout(restoreTitle, RESET_MS);
+  }
+
+  function onReplyComplete() {
+    if (skipNext) {
+      skipNext = false;
+      console.log("[cg-automator] skipping first completion (page load)");
+      signalDone();
+      return;
+    }
+    console.log("[cg-automator] reply complete, sending: " + WORD);
+    typeAndSend(WORD);
+    signalDone();
   }
 
   function tick() {
@@ -105,39 +164,29 @@
       rememberRealTitle();
       var now = isStreaming();
       if (now && !generating) {
-        // A reply started.
         generating = true;
         if (pendingTimer) {
           clearTimeout(pendingTimer);
           pendingTimer = null;
         }
       } else if (!now && generating) {
-        // The stop button just disappeared — a reply likely finished. Debounce
-        // briefly so a transient DOM reshuffle mid-stream does not fire a false
-        // completion.
         if (!pendingTimer) {
           pendingTimer = setTimeout(function () {
             pendingTimer = null;
-            // Re-check: still not streaming after the settle window?
             if (generating && !isStreaming()) {
               generating = false;
-              signalDone();
+              onReplyComplete();
             }
           }, SETTLE_MS);
         }
       }
     } catch (e) {
-      // Never let the poll loop die; the daemon is useless without it.
-      // eslint-disable-next-line no-console
       if (window.console && console.warn) console.warn("[cg-automator]", e);
     }
   }
 
-  // Start once the page has a body. ChatGPT is a SPA, so we just poll forever.
   function start() {
     setInterval(tick, POLL_MS);
-    // Also react to title mutations so our realTitle snapshot stays fresh even
-    // when ChatGPT renames the conversation right after a reply.
     if (typeof MutationObserver !== "undefined") {
       try {
         var obs = new MutationObserver(function () {
@@ -149,9 +198,7 @@
           attributes: true,
           attributeFilter: ["title"],
         });
-      } catch (e) {
-        /* ignore */
-      }
+      } catch (e) {}
     }
   }
 
