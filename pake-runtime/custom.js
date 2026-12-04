@@ -77,6 +77,12 @@
   var logDirty = false;
   var pmView = null; // ProseMirror EditorView, found via React fiber.
 
+  // Guard: set to true only after we have witnessed at least one streaming
+  // session on the current URL (or a confirmed PIN unlock on the current URL).
+  // Prevents sending "continue" on page-load / chat-open when ChatGPT is
+  // already in the middle of a reply and we have never seen a Stop button yet.
+  var seenStreamingOnUrl = null;
+
   var lastKeepalive = 0;       // timestamp of last keep-alive poke
   var lockedOut = false;       // true when the PIN/access screen is showing
 
@@ -414,6 +420,7 @@
           return;
         }
         unlockedUrl = window.location.href;
+        seenStreamingOnUrl = window.location.href;  // unlock counts as a witnessed event
         enterPin(current.input, LOCKED_PIN);
         pinAttempts++;
         // Wait before clearing the busy flag so we can observe whether the
@@ -671,6 +678,14 @@
       unlockedUrl = null;
       stoppedAt = null;
     }
+    // Reset the "seen streaming" guard on navigation so a fresh chat always
+    // waits for the Stop button before it will ever send "continue".
+    if (seenStreamingOnUrl !== url) {
+      if (seenStreamingOnUrl !== null) {
+        addLog("URL changed — resetting seen-streaming guard");
+      }
+      seenStreamingOnUrl = null;
+    }
 
     var editor = getEditor();
     if (!editor) {
@@ -690,6 +705,7 @@
     if (isStreaming()) {
       if (streamingUrl === null) addLog("streaming STARTED");
       streamingUrl = url;
+      seenStreamingOnUrl = url;  // ← we have now witnessed streaming on this URL
       unlockedUrl = null;
       stoppedAt = null;
     } else if (streamingUrl !== null || unlockedUrl !== null) {
@@ -705,6 +721,15 @@
         }
         if (editor.textContent.trim()) {
           addLog("continue skipped: composer has a draft");
+          return;
+        }
+        // Only send "continue" if we have already witnessed at least one
+        // streaming session on this URL (or a PIN unlock that set unlockedUrl).
+        // This prevents the spam that happened when opening a chat mid-reply:
+        // the script had never seen a Stop button, so streamingUrl was null,
+        // but after the reply finished unlockedUrl caused an immediate send.
+        if (seenStreamingOnUrl !== url && !finishedReply) {
+          addLog("continue suppressed: no streaming witnessed yet on this URL");
           return;
         }
         if (!finishedReply) addLog("starting continue after PIN unlock");

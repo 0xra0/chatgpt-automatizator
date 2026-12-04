@@ -17,6 +17,32 @@ PAKE_SRC="${PAKE_SRC:-/mnt/sata/projects/Pake}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT="$(cd "$HERE/.." && pwd)"
 
+# Use the system Rust installation when rustup has no default toolchain set.
+# Looks for toolchains under /mnt/sata/system/rust (the layout on this machine)
+# and falls back to whatever is on PATH if that tree is absent.
+_RUSTUP_HOME="${RUSTUP_HOME:-/mnt/sata/system/rust/rustup}"
+_CARGO_HOME="${CARGO_HOME:-/mnt/sata/system/rust/cargo}"
+if [ -z "${RUSTUP_TOOLCHAIN:-}" ]; then
+  # Pick the newest toolchain that actually has a working rustc binary.
+  # `stable` can be present but incomplete (interrupted install), so we
+  # probe each candidate rather than just taking the last name by version.
+  for _TC in $(ls -1 "$_RUSTUP_HOME/toolchains/" 2>/dev/null | sort -rV); do
+    _BIN="$_RUSTUP_HOME/toolchains/$_TC/bin/rustc"
+    if [ -x "$_BIN" ] && \
+       RUSTUP_TOOLCHAIN="$_TC" RUSTUP_HOME="$_RUSTUP_HOME" "$_BIN" --version >/dev/null 2>&1; then
+      export RUSTUP_TOOLCHAIN="$_TC"
+      break
+    fi
+  done
+fi
+export RUSTUP_HOME="$_RUSTUP_HOME"
+export CARGO_HOME="$_CARGO_HOME"
+# Put the toolchain bin dir first so cargo/rustc resolve without a default.
+if [ -n "${RUSTUP_TOOLCHAIN:-}" ] && \
+   [ -d "$_RUSTUP_HOME/toolchains/$RUSTUP_TOOLCHAIN/bin" ]; then
+  export PATH="$_RUSTUP_HOME/toolchains/$RUSTUP_TOOLCHAIN/bin:$PATH"
+fi
+
 require() { command -v "$1" >/dev/null 2>&1 || { echo "missing: $1" >&2; exit 1; }; }
 
 echo "==> Building the Rust daemon"

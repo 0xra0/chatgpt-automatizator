@@ -437,6 +437,67 @@ for (const draft of ["", "my draft"]) {
   }
 }
 
+// === TEST 7: Opening a chat where ChatGPT is already mid-reply — no spam ===
+console.log("\n=== TEST 7: Chat opens while ChatGPT is already streaming — no spam until it finishes ===\n");
+{
+  const env = createEnv();
+  env.win.location.href = "https://chatgpt.com/c/mid-reply-chat";
+
+  const stop = new FakeElement("button");
+  stop.setAttribute("aria-label", "Stop streaming");
+  const editor = new FakeElement("div");
+  editor.setAttribute("role", "textbox");
+  editor.setAttribute("contenteditable", "true");
+  const send = new FakeElement("button");
+  send.setAttribute("data-testid", "send-button");
+
+  let sent = 0;
+  let pasted = "";
+  editor.addEventListener("paste", event => {
+    pasted = event.clipboardData.getData("text/plain");
+  });
+  send.click = () => { sent++; };
+
+  // Start with the Stop button present — ChatGPT is mid-stream on page open.
+  env.doc.body.appendChild(stop);
+  env.doc.body.appendChild(editor);
+  env.doc.body.appendChild(send);
+
+  // Poll for 5 seconds while streaming — no "continue" should fire.
+  env.advanceTime(5000);
+  assert("no continue while streaming (even at page open)", sent === 0, `sent=${sent}`);
+
+  // ChatGPT finishes: Stop button disappears.
+  env.doc.body.children = [editor, send];
+  env.advanceTime(3000);  // settle time passes
+  assert("exactly one continue after streaming ends", sent === 1, `sent=${sent}`);
+  assert("correct word pasted", pasted === "continue", `pasted=${pasted}`);
+}
+
+// === TEST 8: Chat opens with no streaming — no spurious "continue" sent ===
+console.log("\n=== TEST 8: Chat opens idle (no streaming, no lock) — no continue spam ===\n");
+{
+  const env = createEnv();
+  env.win.location.href = "https://chatgpt.com/c/idle-chat";
+
+  const editor = new FakeElement("div");
+  editor.setAttribute("role", "textbox");
+  editor.setAttribute("contenteditable", "true");
+  const send = new FakeElement("button");
+  send.setAttribute("data-testid", "send-button");
+
+  let sent = 0;
+  send.click = () => { sent++; };
+
+  // Page loads with just the editor — no Stop button, no PIN screen.
+  env.doc.body.appendChild(editor);
+  env.doc.body.appendChild(send);
+
+  // Sit for 30 seconds doing nothing.
+  env.advanceTime(30000);
+  assert("no continue spam on idle chat open", sent === 0, `sent=${sent}`);
+}
+
 // === SUMMARY ===
 console.log("\n=== SUMMARY ===");
 console.log(`Passed: ${passed}, Failed: ${failed}`);

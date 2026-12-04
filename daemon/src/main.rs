@@ -78,16 +78,46 @@ fn main() -> ExitCode {
                     }
                 }
 
-                // Check the exact monitored window. Bound failed focus retries
-                // to the same cadence as successful ones.
+                // Keep the ChatGPT window focused so a locked-chat relock
+                // timer doesn't fire in the background.  Only refocus when the
+                // currently active window is on the SAME workspace as the
+                // ChatGPT window — never steal focus from a different
+                // workspace where the user is actively working.
                 if !keep_focus.is_zero() {
                     if let Some(address) = win.address.as_deref() {
                         match hypr::activewindow() {
                             Ok(Some(active)) if active.address.as_deref() == Some(address) => {
+                                // ChatGPT is already focused — reset the timer.
                                 last_focused = Instant::now();
                             }
-                            Ok(_) if last_focused.elapsed() >= keep_focus => {
-                                debug!("refocusing chatgpt window after {:?}", last_focused.elapsed());
+                            Ok(Some(active))
+                                if last_focused.elapsed() >= keep_focus
+                                    && active.workspace == win.workspace =>
+                            {
+                                // Active window is on the same workspace and
+                                // the timeout has expired: refocus.
+                                debug!(
+                                    "refocusing chatgpt window after {:?} (same workspace)",
+                                    last_focused.elapsed()
+                                );
+                                last_focused = Instant::now();
+                                if let Err(e) = hypr::focus_address(address) {
+                                    warn!("refocus failed: {}", e);
+                                }
+                            }
+                            Ok(Some(_)) => {
+                                // User is on a different workspace — don't
+                                // touch focus. Reset the timer so the clock
+                                // only counts down while ChatGPT is visible.
+                                last_focused = Instant::now();
+                            }
+                            Ok(None) if last_focused.elapsed() >= keep_focus => {
+                                // No window focused at all (e.g. desktop
+                                // clicked); safe to refocus.
+                                debug!(
+                                    "refocusing chatgpt window after {:?} (no active window)",
+                                    last_focused.elapsed()
+                                );
                                 last_focused = Instant::now();
                                 if let Err(e) = hypr::focus_address(address) {
                                     warn!("refocus failed: {}", e);

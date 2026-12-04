@@ -50,5 +50,6 @@
   "multi_instance": false,
   "multi_window": false,
   "launch_at_login": false,
+  "webkit_native": true,
   "content_blocking": []
 }
