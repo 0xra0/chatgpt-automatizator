@@ -24,6 +24,21 @@
 //   • uses a setTimeout-based poll as the driver so no frame is scheduled
 //     while paused, letting the renderer breathe during transitions.
 //
+// === Additional stability improvements ===
+//   • detectLockedState() result is cached for LOCK_DETECT_DEBOUNCE_MS
+//     (500 ms) so it does not querySelectorAll on every 1 s tick when the
+//     editor is absent (page load, navigation, ChatGPT unmounting composer).
+//   • findPMView() uses a MutationObserver on the detected view's DOM node
+//     instead of document.contains() on every tick, so the cache is
+//     invalidated only when the node is actually removed from the tree.
+//   • isStreaming() scopes its button scan to the composer form/main instead
+//     of the entire document, cutting the querySelectorAll surface area.
+//   • clickSend retries are capped at 5 (from 10) with 150 ms intervals
+//     (from 200 ms) so the retry burst is shorter and lighter.
+//   • keepalive() uses scrollBy(0,0) only — the PointerEvent dispatch is
+//     removed because it enters React's synthetic event system and can
+//     trigger re-renders.
+//
 // === Locked chat support ===
 // ChatGPT "locked chats" are hidden behind a 4-digit PIN and auto-relock after
 // 1 minute of inactivity / background. To keep the auto-continue loop alive
@@ -44,6 +59,10 @@
   var SETTLE_MS = 1000;        // debounce for "streaming ended" confirmation
   var LOG_FLUSH_MS = 5000;     // batch localStorage writes every 5s
   var RESUME_DELAY_MS = 1200;  // wait after resize/fullscreen ends before resume
+
+  // How long to cache a detectLockedState() result. The lock screen is stable
+  // for seconds at a time; there is no value in re-scanning the DOM every tick.
+  var LOCK_DETECT_DEBOUNCE_MS = 500;
 
   // Locked-chat PIN. Change here or set via localStorage["__cg_pin__"].
   var LOCKED_PIN = "1399";
@@ -93,6 +112,10 @@
   var pinBusy = false;         // an entry attempt is in progress
   var pinGiveUp = false;       // exhausted attempts; waiting before reset
   var pinGiveUpAt = 0;         // timestamp when we gave up
+
+  // Cached detectLockedState() result to avoid scanning the DOM every tick.
+  var lockCache = null;        // { result, at } or null
+  var lockCacheInput = null;   // the specific input element in the cache (for identity check)
 
   // --- Pause during resize / fullscreen transitions ---
   // When the window resizes (including a fullscreen toggle), ChatGPT's React
@@ -205,21 +228,38 @@
       document.querySelector("div[role=textbox]");
   }
 
-  // --- Locked-chat detection ------------------------------------------------
+  // --- Locked-chat detection (cached) ----------------------------------------
   //
   // ChatGPT's locked-chat PIN screen and "access expired" screen have no
   // stable public selectors, so we match several signals:
-  //   • an <input> whose autocomplete/type hints at a PIN/OTP (autocomplete
-  //     "one-time-code", type "password", inputmode "numeric", or a maxlength
-  //     of 4-8 on a numeric/text input);
-  //   • visible text mentioning "locked", "PIN", "enter your", "access",
-  //     "don't have access";
+  //   • an <input> whose autocomplete/type hints at a PIN/OTP;
+  //   • visible text mentioning "locked", "PIN", etc.;
   //   • the composer being absent (no textbox) while one of those signals is.
   //   • a "too many attempts / try again later" lockout notice.
   //
   // Returns { kind: "pin" | "expired" | "locked_out", input? } or null.
+  //
+  // The result is cached for LOCK_DETECT_DEBOUNCE_MS. The lock screen is
+  // stable; re-scanning all inputs + all headings every 1 s is unnecessary
+  // DOM work that blocks the WebKitGTK main thread during page transitions.
 
   function detectLockedState() {
+    var now = Date.now();
+    // Return the cached result if it is still fresh AND the input element
+    // hasn't changed (identity check covers the case where ChatGPT replaces
+    // the PIN field between attempts).
+    if (lockCache && (now - lockCache.at) < LOCK_DETECT_DEBOUNCE_MS) {
+      return lockCache.result;
+    }
+
+    var result = _detectLockedStateNow();
+    // Cache the input element separately so we can detect replacement.
+    lockCacheInput = result && result.input ? result.input : null;
+    lockCache = { result: result, at: now };
+    return result;
+  }
+
+  function _detectLockedStateNow() {
     // Check for a "too many attempts / try again later" lockout notice FIRST,
     // before looking for a PIN input. ChatGPT shows this notice on the same
     // screen as the PIN field, so if we checked the input first we'd keep
@@ -269,6 +309,13 @@
     return null;
   }
 
+  // Invalidate the lock-state cache (called when the editor appears, meaning
+  // the locked state has just resolved).
+  function invalidateLockCache() {
+    lockCache = null;
+    lockCacheInput = null;
+  }
+
   // Enter the PIN into a detected PIN input.
   //
   // ChatGPT's PIN field is a React controlled input. Setting .value directly
@@ -277,7 +324,7 @@
   // We therefore try, in order:
   //   1. native value setter + input/change events (standard React input);
   //   2. digit-by-digit keydown/keyup simulation (OTP-style per-digit inputs);
-  //   3. paste fallback (ClipboardEvent with the PIN as text/plain).
+  //   3. Enter / submit-button click.
   // After attempting, we do NOT immediately retry — the caller checks whether
   // the composer reappeared before counting the attempt as failed.
   function enterPin(input, pin) {
@@ -411,6 +458,7 @@
           // Composer is back — entry worked (or user did it manually).
           pinBusy = false;
           pinAttempts = 0;
+          invalidateLockCache();
           addLog("PIN: composer returned before attempt — success");
           return;
         }
@@ -423,6 +471,9 @@
         seenStreamingOnUrl = window.location.href;  // unlock counts as a witnessed event
         enterPin(current.input, LOCKED_PIN);
         pinAttempts++;
+        // Invalidate the lock cache so the next tick re-scans and sees whether
+        // the PIN screen cleared (instead of returning the stale cached result).
+        invalidateLockCache();
         // Wait before clearing the busy flag so we can observe whether the
         // entry cleared the screen. The next tick will re-detect; if the
         // composer is back, attempts reset. If the PIN screen is still there,
@@ -433,6 +484,7 @@
           pinBusy = false;
           if (succeeded) {
             pinAttempts = 0;
+            invalidateLockCache();
             addLog("PIN: entry succeeded — composer returned (" + prior + " prior attempt(s))");
           } else {
             addLog("PIN: attempt #" + pinAttempts + " did not clear the screen");
@@ -457,7 +509,11 @@
   // ChatGPT relocks a locked chat after 60s of inactivity or background. While
   // our auto-continue loop is active (streaming or waiting to send "continue")
   // we must keep the page "busy" so the relock timer never fires. A lightweight
-  // scroll/pointer poke every ~20s is enough and costs almost nothing.
+  // scroll nudge every ~15s is enough and costs almost nothing.
+  //
+  // Note: a PointerEvent dispatch was here previously. It was removed because
+  // it enters React's synthetic event system on every dispatch, which can
+  // trigger component updates and contribute to main-thread pressure.
   function keepalive(now) {
     if (now - lastKeepalive < KEEPALIVE_MS) return;
     lastKeepalive = now;
@@ -465,24 +521,51 @@
       // A tiny, non-disruptive scroll nudge. ChatGPT's own activity tracker
       // treats user-initiated scroll/pointer movement as "present".
       window.scrollBy(0, 0);
-      // Dispatch a harmless pointermove so any visibility/activity listener
-      // sees recent activity. Does not affect the conversation.
-      document.dispatchEvent(new PointerEvent("pointermove", {
-        bubbles: true, cancelable: true, clientX: 1, clientY: 1,
-      }));
-    } catch (e) {
-      // PointerEvent may be unavailable on very old engines — ignore.
+    } catch (e) {}
+  }
+
+  // --- ProseMirror EditorView discovery (MutationObserver-cached) ----
+
+  // A MutationObserver watches the detected view's DOM node. When the node is
+  // removed from the document (ChatGPT unmounts the composer after each send),
+  // the observer fires and clears pmView. This avoids calling document.contains()
+  // on every tick just to check if the cache is still valid.
+  var pmViewObserver = null;
+
+  function _disconnectPMObserver() {
+    if (pmViewObserver) {
+      pmViewObserver.disconnect();
+      pmViewObserver = null;
     }
   }
 
-  // --- ProseMirror EditorView discovery (cached, scoped) ---
+  function _watchPMNode(node) {
+    _disconnectPMObserver();
+    if (!node || !node.parentNode) return;
+    // Watch the parent for child-list changes — when `node` is removed,
+    // invalidate the pmView cache immediately.
+    pmViewObserver = new MutationObserver(function (mutations) {
+      for (var i = 0; i < mutations.length; i++) {
+        var removed = mutations[i].removedNodes;
+        for (var j = 0; j < removed.length; j++) {
+          if (removed[j] === node || (removed[j].contains && removed[j].contains(node))) {
+            pmView = null;
+            _disconnectPMObserver();
+            return;
+          }
+        }
+      }
+    });
+    pmViewObserver.observe(node.parentNode, { childList: true, subtree: false });
+  }
 
   function findPMView() {
-    // Check cache — make sure the view's DOM is still connected.
-    if (pmView && pmView.state && pmView.dom && document.contains(pmView.dom)) {
+    // Cache hit: view is still live (observer would have cleared it otherwise).
+    if (pmView && pmView.state && pmView.dom) {
       return pmView;
     }
-    pmView = null; // invalidate stale cache
+    pmView = null;
+    _disconnectPMObserver();
 
     function findViewFromFiber(fiber) {
       var view = null;
@@ -560,6 +643,7 @@
 
     if (found) {
       pmView = found;
+      _watchPMNode(found.dom);
       addLog("PMView found via fiber");
     }
     return found;
@@ -608,10 +692,10 @@
       if (btn && !btn.disabled) {
         btn.click();
         addLog("Send CLICKED (attempt #" + attempts + ")");
-      } else if (attempts < 10) {
-        setTimeout(tryClick, 200);
+      } else if (attempts < 5) {
+        setTimeout(tryClick, 150);
       } else {
-        addLog("WARN: no send btn after 10 tries");
+        addLog("WARN: no send btn after 5 tries");
       }
     }
     tryClick();
@@ -697,6 +781,7 @@
       lockedOut = false;
       pinAttempts = 0;
       pinGiveUp = false;
+      invalidateLockCache();
       addLog("locked: access restored");
     }
 

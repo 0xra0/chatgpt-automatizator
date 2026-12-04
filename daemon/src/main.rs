@@ -90,20 +90,11 @@ fn main() -> ExitCode {
                                 // ChatGPT is already focused — reset the timer.
                                 last_focused = Instant::now();
                             }
-                            Ok(Some(active))
-                                if last_focused.elapsed() >= keep_focus
-                                    && active.workspace == win.workspace =>
-                            {
-                                // Active window is on the same workspace and
-                                // the timeout has expired: refocus.
-                                debug!(
-                                    "refocusing chatgpt window after {:?} (same workspace)",
-                                    last_focused.elapsed()
-                                );
+                            Ok(Some(active)) if active.workspace == win.workspace => {
+                                // User is actively using another window on the
+                                // same workspace — reset the timer so we never
+                                // steal focus while they're working there.
                                 last_focused = Instant::now();
-                                if let Err(e) = hypr::focus_address(address) {
-                                    warn!("refocus failed: {}", e);
-                                }
                             }
                             Ok(Some(_)) => {
                                 // User is on a different workspace — don't
