@@ -20,7 +20,7 @@
 //   • listens only to `window.resize` (real window size changes) and the
 //     `fullscreenchange` event — NOT a body ResizeObserver;
 //   • debounces both with a single trailing timer;
-//   • pauses ALL polling (and the rAF loop is skipped) while paused;
+//   • suspends DOM polling while paused;
 //   • uses a setTimeout-based poll as the driver so no frame is scheduled
 //     while paused, letting the renderer breathe during transitions.
 //
@@ -67,8 +67,9 @@
 
   // ---- State ----------------------------------------------------------------
 
-  var generating = false;
-  var pendingTimer = null;
+  var streamingUrl = null;
+  var unlockedUrl = null;
+  var stoppedAt = null;
   var resetTimer = null;
   var doneCount = 0;
   var realTitle = document.title || "";
@@ -86,7 +87,6 @@
   var pinBusy = false;         // an entry attempt is in progress
   var pinGiveUp = false;       // exhausted attempts; waiting before reset
   var pinGiveUpAt = 0;         // timestamp when we gave up
-  var pinLastInput = null;     // last PIN input element we tried (avoid re-find spam)
 
   // --- Pause during resize / fullscreen transitions ---
   // When the window resizes (including a fullscreen toggle), ChatGPT's React
@@ -95,23 +95,21 @@
   // We pause polling until the transition settles.
   var paused = false;
   var resumeTimer = null;
-  var transitionCount = 0;
+  var pollTimer = null;
 
   function pausePolling() {
     paused = true;
-    transitionCount++;
-    if (resumeTimer) clearTimeout(resumeTimer);
+    stoppedAt = null;
+    clearTimeout(pollTimer);
+    clearTimeout(resumeTimer);
   }
 
   function scheduleResume() {
-    if (resumeTimer) clearTimeout(resumeTimer);
-    var myCount = transitionCount;
+    if (document.hidden) return;
     resumeTimer = setTimeout(function () {
-      // Only resume if no new transition happened while we were waiting.
-      if (myCount === transitionCount) {
-        paused = false;
-        addLog("resumed after resize/fullscreen");
-      }
+      paused = false;
+      addLog("resumed after resize/fullscreen");
+      scheduleNext();
     }, RESUME_DELAY_MS);
   }
 
@@ -136,7 +134,7 @@
   // becomes hidden we pause; on return we debounce a resume.
   document.addEventListener("visibilitychange", function () {
     if (document.hidden) {
-      paused = true;
+      pausePolling();
       addLog("hidden — pausing");
     } else {
       pausePolling();
@@ -152,7 +150,7 @@
     if (log.length > 80) log.shift();
     logDirty = true;
   }
-  addLog("custom.js started (pin=" + LOCKED_PIN + ")");
+  addLog("custom.js started");
 
   // Flush log to localStorage periodically instead of on every addLog call.
   function flushLog() {
@@ -180,6 +178,7 @@
 
   function isStreaming() {
     var root = getComposerScope();
+    if (root.querySelector('[data-testid="stop-button"]')) return true;
     var buttons = root.querySelectorAll("button[aria-label]");
     for (var i = 0; i < buttons.length; i++) {
       var label = (buttons[i].getAttribute("aria-label") || "").trim().toLowerCase();
@@ -215,10 +214,6 @@
   // Returns { kind: "pin" | "expired" | "locked_out", input? } or null.
 
   function detectLockedState() {
-    // If the composer is present we are inside an unlocked chat — not locked.
-    // (Check this first; it's cheap and the common case.)
-    if (getEditor()) return null;
-
     // Check for a "too many attempts / try again later" lockout notice FIRST,
     // before looking for a PIN input. ChatGPT shows this notice on the same
     // screen as the PIN field, so if we checked the input first we'd keep
@@ -369,14 +364,14 @@
         pinGiveUpAt = now;
         addLog("LOCKED OUT by ChatGPT (too many attempts) — stopping PIN entry");
       }
-      return true;
+      return;
     }
 
     // If we gave up recently, wait until the cooldown expires before trying
     // again (resets the attempt counter for a fresh episode).
     if (pinGiveUp) {
       if (now - pinGiveUpAt < PIN_GIVEUP_MS) {
-        return true; // still waiting
+        return; // still waiting
       }
       addLog("PIN give-up cooldown elapsed — resetting attempts");
       pinGiveUp = false;
@@ -387,7 +382,7 @@
     if (state && state.kind === "pin" && state.input) {
       lockedOut = false;
       // An entry attempt is in progress — wait for it to finish / be verified.
-      if (pinBusy) return true;
+      if (pinBusy) return;
       // Hard cap on attempts per episode.
       if (pinAttempts >= PIN_MAX_ATTEMPTS) {
         if (!pinGiveUp) {
@@ -396,13 +391,12 @@
           addLog("PIN: " + pinAttempts + " attempts failed — giving up for " +
                  (PIN_GIVEUP_MS / 1000) + "s to avoid account lockout");
         }
-        return true;
+        return;
       }
       // Start an attempt. Wait a bit before the first attempt so the screen
       // is fully rendered, and add backoff after failures.
       var delay = pinAttempts === 0 ? PIN_FIRST_DELAY_MS : PIN_BACKOFF_MS * pinAttempts;
       pinBusy = true;
-      pinLastInput = state.input;
       addLog("PIN screen detected — scheduling attempt #" + (pinAttempts + 1) +
              " in " + delay + "ms");
       setTimeout(function () {
@@ -414,13 +408,13 @@
           addLog("PIN: composer returned before attempt — success");
           return;
         }
-        if (!pinLastInput || !document.contains(pinLastInput)) {
-          // The PIN input disappeared — screen changed, don't force entry.
+        var current = paused || document.hidden ? null : detectLockedState();
+        if (!current || current.kind !== "pin" || current.input !== state.input) {
           pinBusy = false;
-          addLog("PIN: input disappeared before attempt");
           return;
         }
-        enterPin(pinLastInput, LOCKED_PIN);
+        unlockedUrl = window.location.href;
+        enterPin(current.input, LOCKED_PIN);
         pinAttempts++;
         // Wait before clearing the busy flag so we can observe whether the
         // entry cleared the screen. The next tick will re-detect; if the
@@ -438,7 +432,7 @@
           }
         }, 1500);
       }, delay);
-      return true;
+      return;
     }
 
     if (state && state.kind === "expired") {
@@ -446,18 +440,9 @@
         lockedOut = true;
         addLog("locked: access expired — waiting for PIN screen");
       }
-      return true;
+      return;
     }
 
-    // No locked state and composer present again — clear flags.
-    if (lockedOut || pinAttempts > 0 || pinGiveUp) {
-      lockedOut = false;
-      pinAttempts = 0;
-      pinGiveUp = false;
-      pinBusy = false;
-      addLog("locked: access restored");
-    }
-    return false;
   }
 
   // --- Keep-alive for locked chats ------------------------------------------
@@ -601,15 +586,17 @@
 
   // --- Send button click (limited retries) ---
 
-  function clickSend() {
+  function clickSend(editor, url) {
     addLog("clickSend called");
     var attempts = 0;
     function tryClick() {
+      if (document.hidden || window.location.href !== url || getEditor() !== editor) return;
       attempts++;
-      var btn = document.querySelector('button[type="submit"][aria-label="Send"]') ||
+      var btn = document.querySelector('button[data-testid="send-button"]') ||
         document.querySelector('button[aria-label="Send"]');
       if (!btn) {
-        btn = document.querySelector('button[type="submit"]:not([disabled])');
+        var form = editor.closest("form");
+        if (form) btn = form.querySelector('button[type="submit"]:not([disabled])');
       }
       if (btn && !btn.disabled) {
         btn.click();
@@ -636,14 +623,10 @@
     resetTimer = setTimeout(restoreTitle, RESET_MS);
   }
 
-  function onReplyComplete() {
-    addLog("onReplyComplete, inserting: " + WORD);
-    signalDone();
-
+  function sendContinue(editor, url) {
     var ok = insertText(WORD);
     if (!ok) {
       addLog("insertText failed, trying paste fallback");
-      var editor = getEditor();
       if (editor) {
         editor.focus();
         var dt = new DataTransfer();
@@ -655,97 +638,80 @@
       }
     }
 
-    setTimeout(clickSend, 300);
+    setTimeout(function () { clickSend(editor, url); }, 300);
   }
 
-  // --- Main poll loop (setTimeout-based, pause-aware) ---
-  //
-  // A setTimeout chain (not requestAnimationFrame) drives polling. rAF would
-  // schedule a callback every animation frame even while we only act once per
-  // second, and during a resize/fullscreen transition those frames compete
-  // with ChatGPT's heavy re-rendering on the same main thread. setTimeout
-  // schedules nothing while paused, letting the renderer finish the transition
-  // cleanly — this is what stops the freeze.
-
+  // A single poll loop detects both the lock screen and reply completion.
   function scheduleNext() {
-    setTimeout(loop, POLL_MS);
+    if (!paused && !document.hidden) pollTimer = setTimeout(loop, POLL_MS);
   }
 
   function loop() {
-    if (paused) {
-      // While paused, keep rescheduling but do no DOM work. This lets the
-      // renderer use the whole main thread for the transition.
-      scheduleNext();
-      return;
+    try {
+      tick();
+    } catch (e) {
+      addLog("tick error: " + e);
     }
-    tick();
     scheduleNext();
   }
 
   function tick() {
-    try {
-      var now = Date.now();
+    var now = Date.now();
 
-      // Remember real title (cheap — just a string read).
-      if (document.title.indexOf("__CG_DONE__") !== 0 && document.title !== "") {
-        realTitle = document.title;
-      }
+    if (document.title.indexOf("__CG_DONE__") !== 0 && document.title !== "") {
+      realTitle = document.title;
+    }
 
-      // --- Locked-chat handling (checked before streaming detection) ---
-      // If a PIN/expired screen is up, handle it and skip the continue loop
-      // until the composer is back. We poll this more frequently while locked
-      // out so re-authentication is fast.
-      var locked = detectLockedState();
-      if (handleLockedState(locked)) {
-        // Still keep the keep-alive cadence so we re-check promptly.
-        if (lockedOut) {
-          // Speed up re-checks while waiting for the PIN screen.
+    var url = window.location.href;
+    if (streamingUrl !== null && streamingUrl !== url) {
+      streamingUrl = null;
+      stoppedAt = null;
+    }
+    if (unlockedUrl !== null && unlockedUrl !== url) {
+      unlockedUrl = null;
+      stoppedAt = null;
+    }
+
+    var editor = getEditor();
+    if (!editor) {
+      stoppedAt = null;
+      handleLockedState(detectLockedState());
+      return;
+    }
+    if (lockedOut || pinAttempts > 0 || pinGiveUp) {
+      lockedOut = false;
+      pinAttempts = 0;
+      pinGiveUp = false;
+      addLog("locked: access restored");
+    }
+
+    keepalive(now);
+
+    if (isStreaming()) {
+      if (streamingUrl === null) addLog("streaming STARTED");
+      streamingUrl = url;
+      unlockedUrl = null;
+      stoppedAt = null;
+    } else if (streamingUrl !== null || unlockedUrl !== null) {
+      if (stoppedAt === null) stoppedAt = now;
+      if (now - stoppedAt >= SETTLE_MS) {
+        var finishedReply = streamingUrl !== null;
+        streamingUrl = null;
+        unlockedUrl = null;
+        stoppedAt = null;
+        if (finishedReply) {
+          addLog("confirmed: streaming ended");
+          signalDone();
+        }
+        if (editor.textContent.trim()) {
+          addLog("continue skipped: composer has a draft");
           return;
         }
-        return;
+        if (!finishedReply) addLog("starting continue after PIN unlock");
+        sendContinue(editor, url);
       }
-
-      // --- Keep-alive so a locked chat doesn't auto-relock ---
-      // Only poke when we're in an active conversation (composer present).
-      if (getEditor()) {
-        keepalive(now);
-      }
-
-      // --- Streaming / reply-complete detection ---
-      var streaming = isStreaming();
-      if (streaming && !generating) {
-        generating = true;
-        addLog("streaming STARTED");
-        if (pendingTimer) { clearTimeout(pendingTimer); pendingTimer = null; }
-      } else if (!streaming && generating) {
-        if (!pendingTimer) {
-          addLog("streaming maybe ENDED, debouncing");
-          pendingTimer = setTimeout(function () {
-            pendingTimer = null;
-            if (paused) {
-              // Don't fire during a resize — wait for the next tick.
-              generating = false;
-              addLog("deferred: paused during debounce");
-              return;
-            }
-            if (generating && !isStreaming()) {
-              generating = false;
-              addLog("confirmed: streaming ended");
-              onReplyComplete();
-            }
-          }, SETTLE_MS);
-        }
-      }
-    } catch (e) {
-      addLog("tick error: " + e);
     }
   }
-
-  // NOTE: a separate fast re-auth interval was removed. The main tick() loop
-  // already calls handleLockedState every POLL_MS, and the state machine
-  // inside handleLockedState (pinBusy / pinAttempts / pinGiveUp) prevents
-  // rapid re-entry and account lockout. A second interval only doubled the
-  // calls and risked re-entering the PIN in a loop.
 
   function start() {
     addLog("start() readyState=" + document.readyState);

@@ -18,7 +18,7 @@
 
 use std::process::ExitCode;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod config;
 mod hypr;
@@ -44,19 +44,15 @@ fn main() -> ExitCode {
     let mut last_done = -1i64;
     let mut last_title = String::new();
     let mut misses = 0u32;
-    // Timestamp (ms since epoch) of the last time the ChatGPT window was the
-    // active/focused window. Used by the keep-focus logic to prevent a locked
-    // chat from background-relocking after 60s unfocused.
-    let mut last_focused = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+    let mut last_focused = Instant::now();
+    let keep_focus = Duration::from_millis(cfg.keep_focus_ms);
 
     loop {
         match hypr::clients() {
             Ok(clients) => {
                 misses = 0;
                 let Some(win) = hypr::find_window(&clients, &cfg.window_class) else {
+                    last_focused = Instant::now();
                     thread::sleep(Duration::from_millis(cfg.idle_ms));
                     continue;
                 };
@@ -82,33 +78,22 @@ fn main() -> ExitCode {
                     }
                 }
 
-                // --- Keep the ChatGPT window focused so a locked chat does
-                //     not background-relock after 60s. ChatGPT's locked-chat
-                //     access expires after 1 minute away/background; refocusing
-                //     the window before that keeps the session alive. ---
-                if cfg.keep_focus_ms > 0 {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
-                    let focused = hypr::activewindow()
-                        .ok()
-                        .flatten()
-                        .and_then(|aw| aw.class)
-                        .is_some_and(|c| c.contains(&cfg.window_class));
-                    if focused {
-                        last_focused = now;
-                    } else if now.saturating_sub(last_focused) >= cfg.keep_focus_ms {
-                        // Only refocus if the window still exists and has an
-                        // address (avoid focusing a ghost after it closed).
-                        if let Some(addr) = win.address.as_deref() {
-                            debug!("refocusing chatgpt window (unfocused {}ms)",
-                                   now.saturating_sub(last_focused));
-                            if let Err(e) = hypr::focus_address(addr) {
-                                warn!("refocus failed: {}", e);
-                            } else {
-                                last_focused = now;
+                // Check the exact monitored window. Bound failed focus retries
+                // to the same cadence as successful ones.
+                if !keep_focus.is_zero() {
+                    if let Some(address) = win.address.as_deref() {
+                        match hypr::activewindow() {
+                            Ok(Some(active)) if active.address.as_deref() == Some(address) => {
+                                last_focused = Instant::now();
                             }
+                            Ok(_) if last_focused.elapsed() >= keep_focus => {
+                                debug!("refocusing chatgpt window after {:?}", last_focused.elapsed());
+                                last_focused = Instant::now();
+                                if let Err(e) = hypr::focus_address(address) {
+                                    warn!("refocus failed: {}", e);
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }

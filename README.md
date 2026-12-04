@@ -253,13 +253,14 @@ keeps flowing inside a locked chat:
    don't have access" notice, the script flags the state and re-authenticates
    when the PIN screen reappears (subject to the same retry limits).
 3. **Keep-alive (in-webview)** — while inside an unlocked locked chat, the
-   script pokes the page every ~15 s (a scroll/pointer nudge) so ChatGPT's
-   inactivity tracker never trips the 60 s relock.
+   script attempts to signal activity every ~15 s while the composer is
+   visible. If ChatGPT relocks the chat, the loop waits for the composer to
+   return before resuming. Opening an idle locked chat starts the loop with one
+   `continue` after PIN unlock if the composer is empty.
 4. **Keep-focus (daemon)** — ChatGPT also relocks after 1 minute in the
    background (window unfocused/minimized). The `chatgpt-continue` daemon
    refocuses the ChatGPT window after `--keep-focus-ms` (default 30 s) of being
-   unfocused, so the background-relock timer never completes. Disable with
-   `--keep-focus-ms 0`.
+   unfocused. Disable with `--keep-focus-ms 0`.
 
 > **Why the retry limit?** An earlier version re-entered the PIN every 2.5 s
 > whenever the screen was visible. If the entry didn't clear the screen (wrong

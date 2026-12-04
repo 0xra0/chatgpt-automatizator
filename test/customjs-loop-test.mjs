@@ -357,29 +357,84 @@ console.log("\n=== TEST 4: Normal chat — no PIN interference ===\n");
   assert("no locked-state detection in normal chat", noLockedLogs, "locked state falsely detected");
 }
 
-// === TEST 5: Freeze prevention — polling pauses during "resize" ===
-console.log("\n=== TEST 5: Polling pauses during resize event ===\n");
+console.log("\n=== TEST 5: Continue resumes after lock and fullscreen transition ===\n");
 {
   const env = createEnv();
-  const composer = new FakeElement("div");
-  composer.setAttribute("role", "textbox");
-  composer.setAttribute("contenteditable", "true");
-  env.doc.body.appendChild(composer);
+  env.win.location.href = "https://chatgpt.com/c/test-locked-chat";
+  const editor = new FakeElement("div");
+  editor.setAttribute("role", "textbox");
+  editor.setAttribute("contenteditable", "true");
+  const stop = new FakeElement("button");
+  stop.setAttribute("aria-label", "Stop");
+  const send = new FakeElement("button");
+  send.setAttribute("aria-label", "Send");
+  let sent = 0;
+  let pasted = "";
+  editor.addEventListener("paste", event => {
+    pasted = event.clipboardData.getData("text/plain");
+  });
+  send.click = () => { sent++; };
+  env.doc.body.appendChild(editor);
+  env.doc.body.appendChild(stop);
+  env.advanceTime(1000);
 
-  // Fire a resize event
-  env.doc.dispatchEvent(new Ev("resize"));
+  env.doc.hidden = true;
+  env.doc.dispatchEvent(new Ev("visibilitychange"));
+  setupPinScreen(env.doc, {
+    interceptValue: () => {
+      env.doc.body.children = [];
+      env.doc.body.appendChild(editor);
+      env.doc.body.appendChild(send);
+      env.doc.dispatchEvent(new Ev("fullscreenchange"));
+    },
+  });
+  env.advanceTime(60_000);
+  assert("no continue while chat is hidden and locked", sent === 0 && pasted === "");
 
-  // The script listens on window resize — dispatch via window
-  // Actually the script does window.addEventListener("resize", ...).
-  // In our env, win.addEventListener is a no-op. Let's check the log instead
-  // by advancing time and seeing if "resumed" appears.
-  // Since we can't easily fire window events in the vm, we verify the script
-  // loaded and runs without error.
-  for (let i = 0; i < 5; i++) env.advanceTime(1000);
-  const log = env.getLog();
-  const started = log.some(l => /custom.js started/.test(l));
+  env.doc.hidden = false;
+  env.doc.dispatchEvent(new Ev("visibilitychange"));
+  env.advanceTime(8000);
+  assert("exactly one continue after the composer returns", sent === 1 && pasted === "continue");
 
-  assert("script starts and runs without error", started, "no start log");
+  // A reply ending immediately before a resize must survive the pause.
+  env.doc.body.appendChild(stop);
+  env.advanceTime(1000);
+  env.doc.body.children = [editor, send];
+  env.advanceTime(1000);
+  env.doc.dispatchEvent(new Ev("fullscreenchange"));
+  env.advanceTime(5000);
+  assert("exactly one more continue after fullscreen settles", sent === 2);
+}
+
+console.log("\n=== TEST 6: Opening an idle locked chat starts once and preserves drafts ===\n");
+for (const draft of ["", "my draft"]) {
+  const env = createEnv();
+  env.win.location.href = "https://chatgpt.com/c/idle-locked-chat";
+  let sent = 0;
+  const editor = new FakeElement("div");
+  editor.setAttribute("role", "textbox");
+  editor.setAttribute("contenteditable", "true");
+  editor.textContent = draft;
+  editor.addEventListener("paste", event => {
+    editor.textContent = event.clipboardData.getData("text/plain");
+  });
+  const send = new FakeElement("button");
+  send.setAttribute("data-testid", "send-button");
+  send.click = () => { sent++; };
+  setupPinScreen(env.doc, {
+    interceptValue: () => {
+      env.doc.body.children = [];
+      env.doc.body.appendChild(editor);
+      env.doc.body.appendChild(send);
+    },
+  });
+
+  env.advanceTime(10_000);
+  if (draft) {
+    assert("does not replace or send an existing draft", editor.textContent === draft && sent === 0);
+  } else {
+    assert("sends one continue on first unlock without prior streaming", editor.textContent === "continue" && sent === 1);
+  }
 }
 
 // === SUMMARY ===
