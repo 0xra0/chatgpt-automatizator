@@ -8,7 +8,9 @@
 #   ~/.config/chatgpt-continue/      — default config notes
 #   an autostart .desktop entry      — starts the daemon at Hyprland login
 #
-# Run as root (sudo) for system-wide install, or set PREFIX to a user dir.
+# Run unprivileged: steps that need root (installing into /usr) are elevated
+# automatically via pkexec (polkit password prompt), falling back to sudo.
+# Use PREFIX=$HOME/.local to install entirely without root.
 set -euo pipefail
 
 PREFIX="${PREFIX:-/usr}"
@@ -16,6 +18,39 @@ DATA_DIR="${DATA_DIR:-/usr/lib/pake-chatgpt}"
 PAKE_SRC="${PAKE_SRC:-/mnt/sata/projects/Pake}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT="$(cd "$HERE/.." && pwd)"
+
+# --- privilege escalation (pkexec preferred, sudo fallback) -----------------
+#
+# Only the filesystem writes into system locations are elevated. The cargo
+# builds and the ~/.config autostart entry run as the invoking user, so the
+# rustup/cargo environment and $HOME stay intact (running the whole script
+# under sudo/pkexec would break both).
+SUDO=""
+if [ "$(id -u)" -ne 0 ]; then
+  if command -v pkexec >/dev/null 2>&1; then
+    SUDO="pkexec"
+  elif command -v sudo >/dev/null 2>&1; then
+    SUDO="sudo"
+  else
+    echo "need root for PREFIX=$PREFIX: install pkexec or sudo," >&2
+    echo "or use a user prefix: PREFIX=$HOME/.local DATA_DIR=$HOME/.local/lib/pake-chatgpt bash scripts/install.sh" >&2
+    exit 1
+  fi
+fi
+
+# Run a command as root. pkexec requires a fully-qualified program path and
+# does not do PATH lookup, so resolve the binary first.
+as_root() {
+  if [ -z "$SUDO" ]; then
+    "$@"
+  elif [ "$SUDO" = pkexec ]; then
+    local prog
+    prog="$(command -v "$1")" || { echo "not found: $1" >&2; return 1; }
+    "$SUDO" "$prog" "${@:2}"
+  else
+    "$SUDO" "$@"
+  fi
+}
 
 # Use the system Rust installation when rustup has no default toolchain set.
 # Looks for toolchains under /mnt/sata/system/rust (the layout on this machine)
@@ -53,21 +88,22 @@ echo "==> Building Pake (runtime-template feature)"
   && CARGO_PROFILE_RELEASE_PANIC=abort cargo build --release \
        --no-default-features --features runtime-template,custom-protocol )
 
-install -d "$DATA_DIR/pake-runtime"
-install -m 0644 "$PROJECT/pake-runtime/pake.json"   "$DATA_DIR/pake-runtime/pake.json"
-install -m 0644 "$PROJECT/pake-runtime/app.json"    "$DATA_DIR/pake-runtime/app.json"
-install -m 0644 "$PROJECT/pake-runtime/custom.js"   "$DATA_DIR/pake-runtime/custom.js"
+as_root install -d "$DATA_DIR/pake-runtime"
+as_root install -m 0644 "$PROJECT/pake-runtime/pake.json"   "$DATA_DIR/pake-runtime/pake.json"
+as_root install -m 0644 "$PROJECT/pake-runtime/app.json"    "$DATA_DIR/pake-runtime/app.json"
+as_root install -m 0644 "$PROJECT/pake-runtime/custom.js"   "$DATA_DIR/pake-runtime/custom.js"
 
 echo "==> Installing binaries to $PREFIX/bin"
-install -d "$PREFIX/bin"
-install -m 0755 "$PAKE_SRC/src-tauri/target/release/pake"        "$PREFIX/bin/chatgpt"
-install -m 0755 "$PROJECT/daemon/target/release/chatgpt-continue" "$PREFIX/bin/chatgpt-continue"
+as_root install -d "$PREFIX/bin"
+as_root install -m 0755 "$PAKE_SRC/src-tauri/target/release/pake"        "$PREFIX/bin/chatgpt"
+as_root install -m 0755 "$PROJECT/daemon/target/release/chatgpt-continue" "$PREFIX/bin/chatgpt-continue"
+as_root install -m 0755 "$PROJECT/scripts/chatgpt-safe"                  "$PREFIX/bin/chatgpt-safe"
 
 # The runtime dir must live NEXT TO the chatgpt executable. If PREFIX is /usr,
 # that is /usr/bin/pake-runtime — but /usr/lib is cleaner, so symlink it.
 RUNTIME_NEXT_TO_EXE="$(dirname "$PREFIX/bin/chatgpt")/pake-runtime"
 if [ "$RUNTIME_NEXT_TO_EXE" != "$DATA_DIR/pake-runtime" ]; then
-  ln -sfn "$DATA_DIR/pake-runtime" "$RUNTIME_NEXT_TO_EXE"
+  as_root ln -sfn "$DATA_DIR/pake-runtime" "$RUNTIME_NEXT_TO_EXE"
 fi
 
 echo "==> Installing Hyprland autostart entry"
@@ -83,6 +119,7 @@ echo "  wrote $ENTRY"
 echo
 echo "Done."
 echo "  chatgpt         : $PREFIX/bin/chatgpt  (Pake + runtime-template)"
+echo "  chatgpt-safe    : $PREFIX/bin/chatgpt-safe  (WebKit stability launcher)"
 echo "  runtime inject  : $DATA_DIR/pake-runtime/custom.js"
 echo "  daemon          : $PREFIX/bin/chatgpt-continue"
 echo "  autostart       : $ENTRY"

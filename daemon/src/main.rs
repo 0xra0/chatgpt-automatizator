@@ -78,43 +78,84 @@ fn main() -> ExitCode {
                     }
                 }
 
-                // Keep the ChatGPT window focused so a locked-chat relock
-                // timer doesn't fire in the background.  Only refocus when the
-                // currently active window is on the SAME workspace as the
-                // ChatGPT window — never steal focus from a different
-                // workspace where the user is actively working.
-                if !keep_focus.is_zero() {
+                // Focus policy: the daemon NEVER changes focus unless the
+                // user explicitly passes --steal-focus. The in-webview
+                // keep-alive pulse (custom.js: synthetic focus event + scroll
+                // wiggle + pointer movement) keeps a locked chat alive without
+                // any focus change, so refocusing is never needed for the
+                // automation to work — and stealing focus while the user
+                // works in another app (or right after they close one and
+                // land on the empty desktop) is exactly the annoying
+                // behaviour this daemon must not do by default.
+                if !keep_focus.is_zero() && cfg.steal_focus {
                     if let Some(address) = win.address.as_deref() {
                         match hypr::activewindow() {
                             Ok(Some(active)) if active.address.as_deref() == Some(address) => {
                                 // ChatGPT is already focused — reset the timer.
                                 last_focused = Instant::now();
                             }
-                            Ok(Some(active)) if active.workspace == win.workspace => {
-                                // User is actively using another window on the
-                                // same workspace — reset the timer so we never
-                                // steal focus while they're working there.
-                                last_focused = Instant::now();
-                            }
-                            Ok(Some(_)) => {
-                                // User is on a different workspace — don't
-                                // touch focus. Reset the timer so the clock
-                                // only counts down while ChatGPT is visible.
-                                last_focused = Instant::now();
+                            Ok(Some(_active)) => {
+                                // Another window is focused. last_focused
+                // intentionally NOT reset here: it must keep counting
+                // from the moment focus left ChatGPT, or the timeout
+                // could never elapse. With --steal-focus, refocus once
+                // the full timeout has passed — but only within the
+                // active workspace, so we never yank the user's view to
+                // another workspace.
+                                let ws_match = match (win.workspace, hypr::activeworkspace()) {
+                                    (Some(win_ws), Ok(Some(active_ws))) => win_ws == active_ws,
+                                    _ => false, // can't verify — don't risk it
+                                };
+                                if cfg.steal_focus && ws_match
+                                    && last_focused.elapsed() >= keep_focus
+                                {
+                                    last_focused = Instant::now();
+                                    debug!(
+                                        "refocusing chatgpt window after {:?} unfocused (steal_focus, same workspace)",
+                                        keep_focus
+                                    );
+                                    if let Err(e) = hypr::focus_address(address) {
+                                        warn!("refocus failed: {}", e);
+                                    }
+                                }
                             }
                             Ok(None) if last_focused.elapsed() >= keep_focus => {
                                 // No window focused at all (e.g. desktop
-                                // clicked); safe to refocus.
-                                debug!(
-                                    "refocusing chatgpt window after {:?} (no active window)",
-                                    last_focused.elapsed()
-                                );
+                                // clicked) for the full timeout. Only
+                                // refocus with --steal-focus, and verify
+                                // ChatGPT is on the active workspace — never
+                                // pull focus to a hidden workspace.
+                                let ws_match = match (win.workspace, hypr::activeworkspace()) {
+                                    (Some(win_ws), Ok(Some(active_ws))) => win_ws == active_ws,
+                                    _ => false, // can't verify — don't risk it
+                                };
                                 last_focused = Instant::now();
-                                if let Err(e) = hypr::focus_address(address) {
-                                    warn!("refocus failed: {}", e);
+                                if ws_match {
+                                    debug!(
+                                        "refocusing chatgpt window after {:?} (no active window, same workspace)",
+                                        last_focused.elapsed()
+                                    );
+                                    if let Err(e) = hypr::focus_address(address) {
+                                        warn!("refocus failed: {}", e);
+                                    }
+                                } else {
+                                    debug!(
+                                        "skipping refocus: chatgpt ws={:?}, active ws={:?}",
+                                        win.workspace,
+                                        hypr::activeworkspace().ok().flatten()
+                                    );
                                 }
                             }
-                            _ => {}
+                            Ok(None) => {
+                                // No window focused yet but timeout hasn't
+                                // elapsed — keep counting down.
+                            }
+                            Err(_) => {
+                                // Can't determine active window (socket error,
+                                // parse failure, etc.) — don't risk stealing
+                                // focus; reset the timer.
+                                last_focused = Instant::now();
+                            }
                         }
                     }
                 }

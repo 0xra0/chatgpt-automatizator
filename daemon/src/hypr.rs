@@ -131,6 +131,24 @@ fn parse_activewindow(body: &str) -> Option<Client> {
     }
 }
 
+/// Query `j/activeworkspace` and return its id.
+/// Used to verify the ChatGPT window is on the currently visible workspace
+/// before refocusing it — never steal focus across workspaces.
+pub fn activeworkspace() -> Result<Option<i64>, String> {
+    let body = request_raw("j/activeworkspace")?;
+    Ok(parse_workspace_id(&body))
+}
+
+/// Parse the workspace id from a `j/activeworkspace` response.
+fn parse_workspace_id(body: &str) -> Option<i64> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return None;
+    }
+    // Look for "id": <number> at the top level of the object.
+    field_int(trimmed, "id", "")
+}
+
 /// Focus a window by Hyprland address (e.g. "0x1234abcd"). The address comes
 /// from `j/clients` as a hex string; Hyprland's dispatch expects `address:0x…`.
 pub fn focus_address(addr: &str) -> Result<String, String> {
@@ -340,5 +358,17 @@ mod tests {
         let body = r#"{"class":"foot","title":"sh","address":"0x1"}"#;
         let aw = parse_activewindow(body).expect("a focused client");
         assert_eq!(aw.class.as_deref(), Some("foot"));
+    }
+
+    #[test]
+    fn workspace_id_empty_when_no_workspace() {
+        assert!(parse_workspace_id("").is_none());
+        assert!(parse_workspace_id("{}").is_none());
+    }
+
+    #[test]
+    fn workspace_id_parses_activeworkspace_response() {
+        let body = r#"{"id":3,"name":"3","monitor":"DP-1","windows":2}"#;
+        assert_eq!(parse_workspace_id(body), Some(3));
     }
 }

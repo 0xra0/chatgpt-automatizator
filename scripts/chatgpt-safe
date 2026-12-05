@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# chatgpt-safe — launch the Pake ChatGPT app with WebKitGTK stability
+# workarounds for Hyprland/Wayland, selectable at runtime.
+#
+# Why this exists
+# ---------------
+# The app runs on WebKitGTK 2.50.x (the last GTK3 port; Tauri/wry cannot use
+# the newer GTK4-only engines). On that engine, resizing a window whose page
+# has a very large DOM (a long ChatGPT conversation) can make the WebKitWeb-
+# Process spin in WebCore style recalculation (Style::TreeResolver::resolve,
+# resetStyleForNonRenderedDescendants) for seconds to tens of seconds — the
+# window lags, freezes, and stops responding. The spin is engine-level; no
+# injected JS can prevent it. What you can do is choose how WebKit renders
+# and which GDK backend it uses, which changes how much work every configure
+# event during a drag costs.
+#
+# Modes (env PAKE_GFX_MODE, default "native"):
+#   native  — hardware-accelerated DMA-BUF renderer on Wayland. Fastest when
+#             the GPU stack is healthy (AMD Mesa here). This is what the app
+#             uses by default (pake.json: webkit_native=true).
+#   shm     — Pake's built-in shared-memory renderer
+#             (WEBKIT_DMABUF_RENDERER_FORCE_SHM=1). Every frame goes through
+#             shared memory instead of GPU buffers: no DMA-BUF import bugs,
+#             but a CPU core is pegged while rendering. Use if the native
+#             path shows artifacts/black frames.
+#   safe    — PAKE_LINUX_WEBKIT_SAFE_MODE=1: Pake sets the two legacy
+#             workarounds (WEBKIT_DISABLE_DMABUF_RENDERER=1 +
+#             WEBKIT_DISABLE_COMPOSITING_MODE=1). Most compatible, slowest.
+#   x11     — run under XWayland (GDK_BACKEND=x11). Bypasses the Wayland
+#             resize-configure path entirely; useful when Hyprland's
+#             continuous configure events during a drag starve the webview.
+#
+# Usage:
+#   chatgpt-safe              # native (same as plain `chatgpt`)
+#   PAKE_GFX_MODE=shm chatgpt-safe
+#   PAKE_GFX_MODE=safe chatgpt-safe
+#   PAKE_GFX_MODE=x11 chatgpt-safe
+#
+# Any other CHATGPT_* / WEBKIT_* / GDK_* variables you export are passed
+# through untouched.
+
+set -euo pipefail
+
+MODE="${PAKE_GFX_MODE:-native}"
+
+case "$MODE" in
+  native)
+    # webkit_native=true in pake.json already selects this; nothing to set.
+    exec chatgpt "$@"
+    ;;
+  shm)
+    export WEBKIT_DMABUF_RENDERER_FORCE_SHM=1
+    exec chatgpt "$@"
+    ;;
+  safe)
+    export PAKE_LINUX_WEBKIT_SAFE_MODE=1
+    exec chatgpt "$@"
+    ;;
+  x11)
+    export GDK_BACKEND=x11
+    exec chatgpt "$@"
+    ;;
+  *)
+    echo "chatgpt-safe: unknown PAKE_GFX_MODE '$MODE' (use native|shm|safe|x11)" >&2
+    exit 2
+    ;;
+esac

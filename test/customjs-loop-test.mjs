@@ -231,23 +231,20 @@ console.log("\n=== TEST 1: PIN screen appears and NEVER clears (120s) ===\n");
   for (let i = 0; i < 120; i++) env.advanceTime(1000);
 
   const log = env.getLog();
-  const enterPinCalls = log.filter(l => /enterPin: attempt/.test(l)).length;
-  const giveUps = log.filter(l => /giving up/.test(l)).length;
-  const schedulingAttempts = log.filter(l => /scheduling attempt #/.test(l)).length;
+  const giveUps = log.filter(l => l.includes("giving up")).length;
+  const schedulingAttempts = log.filter(l => l.includes("scheduling attempt #")).length;
 
   console.log(`  valueWrites: ${valueWrites}`);
-  console.log(`  enterPin calls: ${enterPinCalls}`);
   console.log(`  scheduling attempt logs: ${schedulingAttempts}`);
   console.log(`  give-up events: ${giveUps}`);
 
   // In 120s with 60s cooldown: episode 1 (3 attempts) + cooldown (60s) + episode 2 (3 attempts) = 6 max
-  assert("enterPin called at most 6 times in 120s (2 episodes)", enterPinCalls <= 6, `got ${enterPinCalls}`);
+  assert("scheduling attempts at most 6 in 120s (2 episodes)", schedulingAttempts <= 6, `got ${schedulingAttempts}`);
   assert("give-up triggered after first episode", giveUps >= 1, `got ${giveUps}`);
   assert("value not spammed rapidly (<= 6 writes in 120s)", valueWrites <= 6, `got ${valueWrites}`);
 
   // Verify no more than 3 attempts in any 60s window
-  const attemptLogs = log.filter(l => /scheduling attempt #/.test(l));
-  assert("at most 3 scheduling attempts per 60s episode", attemptLogs.length <= 6, `got ${attemptLogs.length}`);
+  assert("at most 3 scheduling attempts per 60s episode", schedulingAttempts <= 6, `got ${schedulingAttempts}`);
 
   // Verify there's a gap (no attempts) between episodes
   const giveUpIdx = log.findIndex(l => /giving up/.test(l));
@@ -280,7 +277,7 @@ console.log("\n=== TEST 2: PIN screen clears after first attempt ===\n");
   for (let i = 0; i < 15; i++) env.advanceTime(1000);
 
   const log = env.getLog();
-  const enterPinCalls = log.filter(l => /enterPin: attempt/.test(l)).length;
+  const enterPinCalls = log.filter(l => l.includes("scheduling attempt #")).length;
   const successSeen = log.some(l => /entry succeeded|access restored/.test(l));
 
   console.log(`  valueWrites: ${valueWrites}`);

@@ -119,7 +119,9 @@ This will:
 - Add a Hyprland autostart entry for the daemon
 
 **Default:** installs to `~/.local` (no root needed).
-**System-wide:** `sudo PREFIX=/usr bash scripts/install.sh`
+**System-wide:** just run `bash scripts/install.sh` — the steps that write to
+`/usr` elevate themselves automatically via **pkexec** (polkit password
+prompt), falling back to `sudo` if pkexec is not installed.
 
 > **Note:** `install.sh` expects the Pake source tree at
 > `/mnt/sata/projects/Pake` by default. Override with
@@ -198,7 +200,10 @@ OPTIONS:
     --word <STR>           Word to send (default: continue)
     --poll-ms <N>          Title poll interval, window present (default: 1000)
     --idle-ms <N>          Poll interval, no window (default: 3000)
-    --keep-focus-ms <N>    Refocus window after this long unfocused (default: 30000, 0=off)
+    --keep-focus-ms <N>    Keep-focus timer (default: 30000, 0=off)
+    --no-steal-focus       Never steal focus (default)
+    --steal-focus          Opt in: refocus after --keep-focus-ms unfocused,
+                           same workspace only
     --once                 Send the word once and exit (testing)
 -v, --verbose              Verbose logging to stderr
 -V, --version              Print version and exit
@@ -252,15 +257,34 @@ keeps flowing inside a locked chat:
 2. **Access-expired recovery** — when ChatGPT shows the "access expired / you
    don't have access" notice, the script flags the state and re-authenticates
    when the PIN screen reappears (subject to the same retry limits).
-3. **Keep-alive (in-webview)** — while inside an unlocked locked chat, the
-   script attempts to signal activity every ~15 s while the composer is
-   visible. If ChatGPT relocks the chat, the loop waits for the composer to
-   return before resuming. Opening an idle locked chat starts the loop with one
-   `continue` after PIN unlock if the composer is empty.
+3. **Keep-alive (in-webview)** — two layers:
+   - **Silent API unlock** (the one that actually holds the chat open):
+     ChatGPT enforces the locked-chat relock server-side — conversation
+     requests return HTTP 423 unless they carry the
+     `x-openai-locked-chats-pin` header, and the UI relocks ~60 s after the
+     last unlock regardless of any in-page activity. The unlock the PIN form
+     performs is a plain API call (`POST /backend-api/locked_chats/unlock`
+     with `{"pin": …}` and the bearer token), so `custom.js` replays it
+     directly every 45 s while a conversation is open. No DOM interaction,
+     no focus change, no workspace switch, nothing visible — the chat simply
+     stays unlocked. Verified live: 5+ minutes of continuous auto-continue
+     with zero relocks (previously one every ~60 s).
+   - **Activity pulse** (fallback): a synthetic `focus` event, a 2 px scroll
+     wiggle and a `pointermove`/`mousemove` pair over the composer every
+     ~15 s. On its own this does **not** prevent the relock (measured), but
+     it is harmless and there if ChatGPT's tracker ever changes. If the chat
+     relocks anyway, the loop waits for the composer to return before
+     resuming. Opening an idle locked chat starts the loop with one
+     `continue` after PIN unlock if the composer is empty.
 4. **Keep-focus (daemon)** — ChatGPT also relocks after 1 minute in the
-   background (window unfocused/minimized). The `chatgpt-continue` daemon
-   refocuses the ChatGPT window after `--keep-focus-ms` (default 30 s) of being
-   unfocused. Disable with `--keep-focus-ms 0`.
+   background. By default the daemon does **not** touch focus at all: the
+   in-webview pulse (synthetic `focus` event + scroll wiggle + pointer
+   movement, every ~15 s) is what keeps the locked chat alive while you work
+   in other apps — no focus changes, no workspace switches. If the pulse
+   alone ever stops being enough, `--steal-focus` opts into refocusing the
+   ChatGPT window after `--keep-focus-ms` (default 30 s) unfocused, and even
+   then only within the active workspace. `--keep-focus-ms 0` disables the
+   timer logic entirely.
 
 > **Why the retry limit?** An earlier version re-entered the PIN every 2.5 s
 > whenever the screen was visible. If the entry didn't clear the screen (wrong
@@ -304,7 +328,85 @@ The fix:
 - drives polling with a `setTimeout` chain (not `requestAnimationFrame`) so
   **no** callback is scheduled while paused, letting the renderer finish the
   transition on its own;
-- pauses all DOM work during the transition and resumes only after it settles.
+- pauses all DOM work during the transition and resumes only after it settles;
+- a watchdog (running inside the always-alive log flusher) force-resumes the
+  loop if it has been paused far longer than the resume delay while the page
+  is visible. Without it, a resize/fullscreen event that arrived while the
+  page was hidden (other Hyprland workspace, minimized) left `paused=true`
+  forever when no `visibilitychange` followed — silently killing the
+  auto-continue loop.
+
+### Event-driven DOM detection (the idle-CPU fix)
+
+The first version of this script re-ran several `querySelectorAll` scans over
+the whole document on **every 1 s tick**: all `button[aria-label]` elements
+under `<main>` (a long conversation has hundreds), every `<input>`, and a
+7-selector heading scan — plus a lock-state cache whose 500 ms freshness
+window was shorter than the 1000 ms poll, so it never hit and re-scanned
+every tick anyway.
+
+On WebKitGTK 2.50.x with ChatGPT's stylesheet that showed up in `perf record`
+as `ElementRuleCollector::collectMatchingRulesForList` /
+`SelectorChecker::matchRecursively` burning **60–75% of a core at idle**, with
+the web process at ~870 MB RSS. The app lagged and felt frozen before any
+resize happened.
+
+The fix makes detection event-driven:
+
+- one `MutationObserver` on `document.body` sets a `domDirty` flag and does
+  nothing else;
+- each tick reads O(1) caches (`isConnected` / size checks on the cached
+  editor, Stop button and composer scope);
+- a full scan runs **at most once per mutation batch** — steady streaming
+  (cached Stop button still shown), an idle chat and a PIN screen cost zero
+  queries per tick;
+- a connected-but-`display:none` Stop button does not count as streaming
+  (checked via `offsetWidth/offsetHeight/getClientRects`, defaulting to
+  "shown" when the environment cannot tell, e.g. the test fakes);
+- environments without `MutationObserver` fall back to the old per-tick
+  behaviour, which is what the test harness exercises.
+
+Measured on this machine (same page, same session): **76% → 1%** idle CPU,
+and a 60-resize burst went from "still busy after 8–12 s, peak 135–260%" to
+"settled in 200 ms, peak 0%".
+
+### WebKitGTK engine-level resize lag (not fixable from JS)
+
+This app ships on **WebKitGTK 2.50.x** — the last GTK3 port; Tauri/wry cannot
+use the newer GTK4-only engines. On that engine, resizing a window whose page
+has a very large DOM (a long ChatGPT conversation) can make the
+`WebKitWebProcess` spin in WebCore style recalculation
+(`Style::TreeResolver::resolve`, `resetStyleForNonRenderedDescendants`,
+container-query and anchor-position code paths) for seconds to tens of
+seconds — the window lags or stops responding while it runs. `perf record`
+against the web process confirms the profile. It is engine-level (upstream
+bug 276845 documents the AMD-Wayland resize jank), so no injected script can
+prevent it; what you can change is how WebKit renders and which GDK backend
+it uses.
+
+`scripts/chatgpt-safe` (installed as `chatgpt-safe`) picks that at runtime
+via `PAKE_GFX_MODE`:
+
+| mode   | what it sets | when to use |
+|--------|--------------|-------------|
+| `native` (default) | nothing — hardware DMA-BUF renderer (`webkit_native: true`) | healthy GPU stack (AMD Mesa here); fastest |
+| `shm` | `WEBKIT_DMABUF_RENDERER_FORCE_SHM=1` | native path shows artifacts / black frames |
+| `safe` | `PAKE_LINUX_WEBKIT_SAFE_MODE=1` (both legacy workarounds) | most compatible, slowest |
+| `x11` | `GDK_BACKEND=x11` (XWayland) | bypasses the Wayland resize-configure path |
+
+```bash
+PAKE_GFX_MODE=shm chatgpt-safe
+```
+
+Hyprland-side tips that reduce per-configure-event work while dragging:
+
+```ini
+# ~/.config/hypr/hyprland.conf
+windowrule = nomaxsize, class:^(chatgpt)$   # let the app pick its own size
+```
+
+and avoid fractional scaling (`scale = 1`) for this window if you use it —
+WebKitGTK 2.50 re-rasterises the whole layer on every scale change.
 
 ---
 
@@ -333,17 +435,35 @@ The fix:
   found via the fiber tree. ChatGPT may have updated their React component
   structure. Check the debug log for `"ERROR: no PMView found"`.
 
-- **Locked chat keeps relocking / continue stops** — the keep-alive poke runs
-  every ~20 s while the composer is present. If ChatGPT changed their
-  inactivity detection, raise the cadence by lowering `KEEPALIVE_MS` in
-  `custom.js`. If the PIN screen isn't detected, check the debug log for
+- **Locked chat keeps relocking / continue stops** — two independent causes,
+  both fixed:
+    1. *Inactivity/background relock*: fixed by the silent API unlock above
+     (`POST /backend-api/locked_chats/unlock` every 45 s). The old
+     `scrollBy(0, 0)` pulse was a no-op, and even real synthetic activity
+     does not reset the server-side timer. If the PIN changes, update
+     `LOCKED_PIN` in `custom.js`.
+  2. *Background relock while you work elsewhere*: fixed without stealing
+     focus. The keep-alive pulse now dispatches a synthetic `focus` event
+     (plus the scroll wiggle and pointer movement), which resets ChatGPT's
+     background-relock timer from inside the page — the compositor never
+     changes focus. The daemon only refocuses if you explicitly pass
+     `--steal-focus`.
+  If the PIN screen isn't detected, check the debug log for
   `"locked: PIN screen detected"`; ChatGPT may have changed the PIN input's
   attributes — extend the match in `detectLockedState()`.
 
-- **App freezes on fullscreen / resize** — this was fixed by dropping the body
-  `ResizeObserver` and pausing polling during transitions. If it recurs, check
-  the debug log for `"resumed after resize/fullscreen"` entries and confirm no
-  other injected script is observing `document.body` layout.
+- **App freezes on fullscreen / resize** — two different causes:
+  1. *Automator-related* (fixed): the old body `ResizeObserver` storm, and a
+     stale-pause wedge that stopped auto-continue after a resize on a hidden
+     workspace. Both fixed in `custom.js`; check the debug log for
+     `"watchdog: stale pause detected, resuming"`.
+  2. *Engine-level*: WebKitGTK 2.50.x style-recalculation spin on large
+     pages during resizes (verified with `perf record` on the web process:
+     `Style::TreeResolver::resolve` + `resetStyleForNonRenderedDescendants`
+     dominating). It recovers on its own after seconds; long conversations
+     make it worse. Try `PAKE_GFX_MODE=shm chatgpt-safe` or
+     `PAKE_GFX_MODE=x11 chatgpt-safe`, and keep conversations shorter or
+     start a new chat before resizing.
 
 ---
 

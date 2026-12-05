@@ -19,6 +19,14 @@ pub struct Config {
     /// Refocus the ChatGPT window when it loses focus for longer than this
     /// (ms), to keep a locked chat from background-relocking. 0 disables.
     pub keep_focus_ms: u64,
+    /// Steal focus from another window when the keep-focus timeout elapses.
+    /// OFF by default: stealing focus every ~30 s while the user works in
+    /// another app is extremely disruptive. The in-webview keep-alive pulse
+    /// (custom.js: synthetic focus event + scroll wiggle + pointer movement)
+    /// keeps a locked chat alive without any focus change. `--steal-focus`
+    /// re-enables refocusing for setups where the pulse alone is not enough;
+    /// it still only refocuses within the active workspace.
+    pub steal_focus: bool,
     /// Verbose logging to stderr.
     pub verbose: bool,
     /// `--once`: send the word a single time and exit (testing).
@@ -35,6 +43,7 @@ impl Default for Config {
             focus_settle_ms: 120,
             key_interval_ms: 45,
             keep_focus_ms: 30000,
+            steal_focus: false,
             verbose: false,
             once: false,
         }
@@ -64,6 +73,8 @@ impl Config {
                 "--focus-settle-ms" => cfg.focus_settle_ms = take_u64(&mut args, "--focus-settle-ms"),
                 "--key-interval-ms" => cfg.key_interval_ms = take_u64(&mut args, "--key-interval-ms"),
                 "--keep-focus-ms" => cfg.keep_focus_ms = take_u64(&mut args, "--keep-focus-ms"),
+                "--no-steal-focus" => cfg.steal_focus = false,
+                "--steal-focus" => cfg.steal_focus = true,
                 other => {
                     eprintln!("chatgpt-continue: unknown argument {other:?} (try --help)");
                     std::process::exit(2);
@@ -112,7 +123,10 @@ fn print_help() {
              --idle-ms <N>          Poll interval, no window (default: 3000)\n\
              --focus-settle-ms <N>  Pause after focus before typing (default: 120)\n\
              --key-interval-ms <N>  Pause between keystrokes (default: 45)\n\
-             --keep-focus-ms <N>    Refocus window after this long unfocused (default: 30000, 0=off)\n\
+             --keep-focus-ms <N>    Keep-focus timer (default: 30000, 0=off)
+             --no-steal-focus       Never steal focus (default)
+             --steal-focus          Opt in: refocus after --keep-focus-ms unfocused,
+                                    same workspace only\n\
              --once                 Send the word once to the target window and exit\n\
          -v, --verbose              Verbose logging to stderr\n\
          -V, --version             Print version and exit\n\

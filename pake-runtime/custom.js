@@ -33,6 +33,13 @@
 //     invalidated only when the node is actually removed from the tree.
 //   • isStreaming() scopes its button scan to the composer form/main instead
 //     of the entire document, cutting the querySelectorAll surface area.
+//   • EVENT-DRIVEN DETECTION: a single MutationObserver on document.body
+//     only sets a dirty flag; each 1 s tick reads O(1) caches (isConnected
+//     checks) and a full scan runs at most once per mutation batch. The old
+//     code re-scanned all buttons under <main>, all inputs and all headings
+//     EVERY tick — on WebKitGTK 2.50.x with ChatGPT's stylesheet that showed
+//     up in perf as ElementRuleCollector / SelectorChecker::matchRecursively
+//     burning 60%+ of a core at idle, which made the whole app feel frozen.
 //   • clickSend retries are capped at 5 (from 10) with 150 ms intervals
 //     (from 200 ms) so the retry burst is shorter and lighter.
 //   • keepalive() uses scrollBy(0,0) only — the PointerEvent dispatch is
@@ -75,6 +82,7 @@
   // background. We poke the page well before that so access never expires
   // while a conversation is mid-stream or waiting on "continue".
   var KEEPALIVE_MS = 15000;    // every 15s — comfortably under the 60s limit
+  var UNLOCK_MS = 45000;       // silent API re-unlock cadence (under the 60s relock)
 
   // PIN auto-entry retry limits. ChatGPT temporarily disables access after
   // too many incorrect attempts, so we MUST NOT spam the PIN field. We try
@@ -103,6 +111,9 @@
   var seenStreamingOnUrl = null;
 
   var lastKeepalive = 0;       // timestamp of last keep-alive poke
+  var lastSilentUnlock = 0;    // timestamp of last silent API unlock
+  var cgAccessToken = null;    // cached ChatGPT access token for the API unlock
+  var cgTokenAt = 0;
   var lockedOut = false;       // true when the PIN/access screen is showing
 
   // PIN-entry state machine. Prevents the infinite-loop / account-lockout
@@ -123,23 +134,31 @@
   // the WebKitGTK main thread (shared by JS + rendering), causing a freeze.
   // We pause polling until the transition settles.
   var paused = false;
+  var pausedAt = 0;            // when pausePolling() last ran (watchdog)
   var resumeTimer = null;
   var pollTimer = null;
 
   function pausePolling() {
     paused = true;
+    pausedAt = Date.now();
     stoppedAt = null;
     clearTimeout(pollTimer);
     clearTimeout(resumeTimer);
   }
 
+  function resumePolling() {
+    if (!paused) return;
+    paused = false;
+    clearTimeout(resumeTimer);
+    resumeTimer = null;
+    domDirty = true; // layout may have replaced cached elements
+    addLog("resumed after resize/fullscreen");
+    scheduleNext();
+  }
+
   function scheduleResume() {
-    if (document.hidden) return;
-    resumeTimer = setTimeout(function () {
-      paused = false;
-      addLog("resumed after resize/fullscreen");
-      scheduleNext();
-    }, RESUME_DELAY_MS);
+    clearTimeout(resumeTimer);
+    resumeTimer = setTimeout(resumePolling, RESUME_DELAY_MS);
   }
 
   // ONLY listen to real window resize events — not a body ResizeObserver,
@@ -187,6 +206,16 @@
       logDirty = false;
       try { localStorage.setItem("__cg_log__", JSON.stringify(log)); } catch (e) {}
     }
+    // Watchdog: a resize/fullscreen event that arrived while the page was
+    // hidden (other Hyprland workspace, minimized) used to leave paused=true
+    // forever when no visibilitychange followed — silently killing the
+    // auto-continue loop. If we have been paused far longer than the resume
+    // delay while the page is perfectly visible, resume unconditionally.
+    if (paused && !document.hidden && pausedAt &&
+        Date.now() - pausedAt > RESUME_DELAY_MS + 5000) {
+      addLog("watchdog: stale pause detected, resuming");
+      resumePolling();
+    }
   }
   setInterval(flushLog, LOG_FLUSH_MS);
 
@@ -198,34 +227,137 @@
     }
   }
 
-  // --- Streaming detection (scoped DOM query) ---
+  // --- Streaming / editor detection (event-driven, cached) -------------------
+  //
+  // A single MutationObserver on document.body only sets a dirty flag; each
+  // tick reads O(1) caches (isConnected checks) and a full DOM scan runs at
+  // most once per mutation batch:
+  //   • steady streaming: cached Stop button still connected → no query at all
+  //   • idle chat / PIN screen: DOM quiet → no query at all
+  // Without this, the per-tick querySelectorAll scans (all buttons under
+  // <main>, all inputs, all headings) cost more CPU than everything else on
+  // the page combined on WebKitGTK 2.50.x.
+
+  var domDirty = true;          // DOM changed since the last full scan
+  var watcherActive = false;    // MutationObserver installed?
+  var editorCached = null;      // cached composer textbox element
+  var editorAbsent = false;     // last scan found no editor
+  var stopBtnCached = null;     // cached Stop button element (streaming marker)
+  var scopeCached = null;       // cached composer scope element
+
+  function isConnected(el) {
+    if (!el) return false;
+    if (typeof el.isConnected === "boolean") return el.isConnected;
+    try {
+      if (el.ownerDocument && el.ownerDocument.contains) {
+        return !!el.ownerDocument.contains(el);
+      }
+    } catch (e) {}
+    // Cannot tell (test fakes, exotic environments) → assume connected.
+    return true;
+  }
+
+  // Connected but display:none (or zero-size) elements must NOT count:
+  // a hidden Stop button would otherwise read as "streaming" forever.
+  function isElementShown(el) {
+    if (!el) return false;
+    if (typeof el.isConnected === "boolean" && !el.isConnected) return false;
+    try {
+      var w = el.offsetWidth, h = el.offsetHeight;
+      if (typeof w === "number" || typeof h === "number") {
+        return !!(w || h || (el.getClientRects && el.getClientRects().length));
+      }
+      if (el.getClientRects) return el.getClientRects().length > 0;
+    } catch (e) {}
+    // Cannot tell (test fakes, exotic environments) → assume shown.
+    return true;
+  }
+
+  function installDomWatcher() {
+    if (watcherActive || typeof MutationObserver !== "function" || !document.body) return;
+    try {
+      var mo = new MutationObserver(function () {
+        domDirty = true;
+      });
+      mo.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["aria-label", "data-testid", "disabled", "class", "style"],
+        characterData: true,
+      });
+      watcherActive = true;
+    } catch (e) {
+      addLog("dom watcher unavailable: " + e);
+    }
+  }
+
+  // One DOM pass per mutation batch. Everything else reads the caches.
+  function scanDom() {
+    domDirty = false;
+    scopeCached = null;
+    editorCached = document.querySelector('div[role="textbox"][contenteditable="true"]') ||
+      document.querySelector("div[role=textbox]") || null;
+    editorAbsent = !editorCached;
+    stopBtnCached = null;
+    if (editorCached) {
+      var root = getComposerScope();
+      var btn = root.querySelector('[data-testid="stop-button"]');
+      if (!btn) {
+        var buttons = root.querySelectorAll("button[aria-label]");
+        for (var i = 0; i < buttons.length; i++) {
+          var label = (buttons[i].getAttribute("aria-label") || "").trim().toLowerCase();
+          if (!label) continue;
+          if (label.indexOf("stop") === 0 || label.indexOf("停止") === 0 ||
+            label.indexOf("durdur") === 0 || label.indexOf("arrêter") === 0 ||
+            label.indexOf("detener") === 0 || label.indexOf("parar") === 0 ||
+            label.indexOf("stopp") === 0) {
+            if (/^send|发送|gönder|envoyer|enviar|senden/i.test(label)) continue;
+            btn = buttons[i];
+            break;
+          }
+        }
+      }
+      // A display:none stop button is not streaming.
+      stopBtnCached = btn && isElementShown(btn) ? btn : null;
+    } else {
+      // No composer → possibly a PIN / access-expired screen. Refresh the
+      // lock cache in the same pass so the tick never needs its own scan.
+      var result = _detectLockedStateNow();
+      lockCacheInput = result && result.input ? result.input : null;
+      lockCache = { result: result, at: Date.now() };
+    }
+  }
 
   function getComposerScope() {
-    return document.querySelector("form[data-chatgpt-composer]") ||
+    if (scopeCached && isConnected(scopeCached)) return scopeCached;
+    scopeCached = document.querySelector("form[data-chatgpt-composer]") ||
       document.querySelector("main") || document;
+    return scopeCached;
   }
 
   function isStreaming() {
-    var root = getComposerScope();
-    if (root.querySelector('[data-testid="stop-button"]')) return true;
-    var buttons = root.querySelectorAll("button[aria-label]");
-    for (var i = 0; i < buttons.length; i++) {
-      var label = (buttons[i].getAttribute("aria-label") || "").trim().toLowerCase();
-      if (!label) continue;
-      if (label.indexOf("stop") === 0 || label.indexOf("停止") === 0 ||
-        label.indexOf("durdur") === 0 || label.indexOf("arrêter") === 0 ||
-        label.indexOf("detener") === 0 || label.indexOf("parar") === 0 ||
-        label.indexOf("stopp") === 0) {
-        if (/^send|发送|gönder|envoyer|enviar|senden/i.test(label)) continue;
-        return true;
-      }
+    // No MutationObserver (test fakes, exotic environments): re-query every
+    // tick exactly like the pre-event-driven code did.
+    if (!watcherActive) { scanDom(); return !!stopBtnCached; }
+    // O(1) fast path: the cached Stop button is still shown.
+    if (stopBtnCached) {
+      if (isElementShown(stopBtnCached)) return true;
+      stopBtnCached = null;
     }
-    return false;
+    if (!domDirty) return false; // DOM quiet since the last (negative) scan
+    scanDom();
+    return !!stopBtnCached;
   }
 
   function getEditor() {
-    return document.querySelector('div[role="textbox"][contenteditable="true"]') ||
-      document.querySelector("div[role=textbox]");
+    if (!watcherActive) { scanDom(); return editorCached; } // legacy per-tick behaviour
+    if (editorCached && isConnected(editorCached)) return editorCached;
+    if (editorCached) editorCached = null;
+    // Idle PIN screen: last scan found no editor and nothing changed since.
+    if (editorAbsent && !domDirty) return null;
+    if (domDirty) scanDom();
+    return editorCached;
   }
 
   // --- Locked-chat detection (cached) ----------------------------------------
@@ -245,10 +377,9 @@
 
   function detectLockedState() {
     var now = Date.now();
-    // Return the cached result if it is still fresh AND the input element
-    // hasn't changed (identity check covers the case where ChatGPT replaces
-    // the PIN field between attempts).
-    if (lockCache && (now - lockCache.at) < LOCK_DETECT_DEBOUNCE_MS) {
+    // Fresh cache, or the DOM hasn't changed since the scan that produced it
+    // (the lock screen cannot change without a mutation, which sets domDirty).
+    if (lockCache && ((now - lockCache.at) < LOCK_DETECT_DEBOUNCE_MS || !domDirty)) {
       return lockCache.result;
     }
 
@@ -331,7 +462,10 @@
     addLog("enterPin: attempt (method 1 — native setter)");
     var ok = false;
     try {
-      input.focus();
+      // Only grab focus when the page actually has it. In a background
+      // webview, element.focus() can make WebKitGTK ask the compositor to
+      // activate the window — stealing the user's focus mid-work.
+      if (document.hasFocus()) input.focus();
       input.select && input.select();
       var nativeSet = Object.getOwnPropertyDescriptor(
         window.HTMLInputElement.prototype, "value"
@@ -353,7 +487,7 @@
     if (!ok) {
       addLog("enterPin: method 2 — digit-by-digit keypress");
       try {
-        input.focus();
+        if (document.hasFocus()) input.focus();
         for (var d = 0; d < pin.length; d++) {
           var ch = pin.charAt(d);
           input.dispatchEvent(new KeyboardEvent("keydown", {
@@ -508,20 +642,118 @@
   //
   // ChatGPT relocks a locked chat after 60s of inactivity or background. While
   // our auto-continue loop is active (streaming or waiting to send "continue")
-  // we must keep the page "busy" so the relock timer never fires. A lightweight
-  // scroll nudge every ~15s is enough and costs almost nothing.
+  // we must keep the page "busy" so the relock timer never fires.
   //
-  // Note: a PointerEvent dispatch was here previously. It was removed because
-  // it enters React's synthetic event system on every dispatch, which can
-  // trigger component updates and contribute to main-thread pressure.
+  // The previous pulse — window.scrollBy(0, 0) — was a NO-OP: a zero-delta
+  // scroll produces no scroll event at all, so ChatGPT's inactivity timer
+  // never saw activity and locked chats still relocked after ~1–2 minutes.
+  //
+  // The pulse now produces real activity signals, throttled to every 15 s:
+  //   1. a 2px scroll wiggle (down then back) — generates actual scroll
+  //      events with zero net movement;
+  //   2. a pointermove/mousemove pair over the composer area — synthetic
+  //      (isTrusted=false) but ChatGPT's activity listeners run for them,
+  //      and pointermove enters no text and clicks nothing.
+  // --- Silent API unlock -----------------------------------------------------
+  //
+  // ChatGPT enforces the locked-chat relock SERVER-SIDE: conversation requests
+  // return HTTP 423 unless they carry the "x-openai-locked-chats-pin" header,
+  // and the UI relocks ~60 s after the last unlock. The in-page pulse (scroll
+  // wiggle + synthetic pointer/focus events) does NOT reset that timer — only
+  // a real unlock does.
+  //
+  // The unlock itself is a plain API call the PIN form makes:
+  //   POST /backend-api/locked_chats/unlock  {"pin":"…"}
+  // So we replay it directly every UNLOCK_MS while a conversation is open.
+  // No DOM interaction, no focus change, no workspace switch, nothing visible
+  // — the chat simply stays unlocked while the automator works.
+  var silentUnlockInFlight = false;
+
+  function getCgToken() {
+    var now = Date.now();
+    if (cgAccessToken && now - cgTokenAt < 600000) return Promise.resolve(cgAccessToken);
+    return fetch("/api/auth/session", { credentials: "include" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        cgAccessToken = j.accessToken || null;
+        cgTokenAt = now;
+        return cgAccessToken;
+      })
+      .catch(function () { return null; });
+  }
+
+  function silentUnlock() {
+    if (silentUnlockInFlight) return;
+    silentUnlockInFlight = true;
+    getCgToken().then(function (token) {
+      if (!token) { silentUnlockInFlight = false; return; }
+      fetch("/backend-api/locked_chats/unlock", {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+        body: JSON.stringify({ pin: LOCKED_PIN }),
+      }).then(function (r) {
+        silentUnlockInFlight = false;
+        if (r.ok) {
+          lastSilentUnlock = Date.now();
+          addLog("silent unlock ok");
+        } else {
+          addLog("silent unlock HTTP " + r.status);
+        }
+      }).catch(function (e) {
+        silentUnlockInFlight = false;
+        addLog("silent unlock error: " + e);
+      });
+    });
+  }
+
   function keepalive(now) {
+    // Silent unlock first: while a conversation is open, keep the server-side
+    // lock open so the UI never flips to the PIN screen mid-loop.
+    if (now - lastSilentUnlock >= UNLOCK_MS &&
+        (seenStreamingOnUrl !== null || /\/c\//.test(window.location.pathname))) {
+      silentUnlock();
+    }
     if (now - lastKeepalive < KEEPALIVE_MS) return;
     lastKeepalive = now;
     try {
-      // A tiny, non-disruptive scroll nudge. ChatGPT's own activity tracker
-      // treats user-initiated scroll/pointer movement as "present".
-      window.scrollBy(0, 0);
-    } catch (e) {}
+      // 0) A synthetic focus event. When the user is working in another
+      //    window the page never gets a real focus event, and a background
+      //    relock timer that was armed on blur stays armed. Dispatching a
+      //    synthetic focus runs ChatGPT's own focus listeners (they fire for
+      //    untrusted events), which is the most likely signal to reset that
+      //    timer — all without the compositor changing focus at all.
+      if (typeof FocusEvent === "function") {
+        window.dispatchEvent(new FocusEvent("focus"));
+      } else {
+        window.dispatchEvent(new Event("focus"));
+      }
+    } catch (e0) {}
+    try {
+      // 1) Real scroll events, net-zero movement.
+      var y = window.scrollY || 0;
+      window.scrollTo(0, y + 2);
+      window.scrollTo(0, y);
+    } catch (e1) {}
+    try {
+      // 2) Pointer movement over the composer (or body as fallback).
+      var target = (editorCached && isConnected(editorCached))
+        ? editorCached : document.body;
+      var cx = 10, cy = 10;
+      if (target.getBoundingClientRect) {
+        var r = target.getBoundingClientRect();
+        cx = Math.round(r.left + r.width / 2);
+        cy = Math.round(r.top + Math.min(r.height / 2, 40));
+      }
+      if (typeof PointerEvent === "function") {
+        target.dispatchEvent(new PointerEvent("pointermove", {
+          bubbles: true, clientX: cx, clientY: cy,
+        }));
+      }
+      target.dispatchEvent(new MouseEvent("mousemove", {
+        bubbles: true, clientX: cx, clientY: cy,
+      }));
+    } catch (e2) {}
   }
 
   // --- ProseMirror EditorView discovery (MutationObserver-cached) ----
@@ -669,7 +901,10 @@
     view.dispatch(tr);
     view.dispatch(view.state.tr.deleteSelection());
     view.dispatch(view.state.tr.insertText(text));
-    view.focus();
+    // Do not focus the editor from a background window: element.focus() in an
+    // unfocused WebKitGTK webview can request window activation and steal the
+    // user's focus. Insertion and the programmatic Send click work without it.
+    if (document.hasFocus()) view.focus();
 
     addLog("insertText via PM API, text: " + view.state.doc.textContent.slice(0, 30));
     return true;
@@ -680,22 +915,33 @@
   function clickSend(editor, url) {
     addLog("clickSend called");
     var attempts = 0;
+    var reinserted = false;
     function tryClick() {
-      if (document.hidden || window.location.href !== url || getEditor() !== editor) return;
+      if (document.hidden || window.location.href !== url) return;
       attempts++;
+      var current = getEditor();
       var btn = document.querySelector('button[data-testid="send-button"]') ||
         document.querySelector('button[aria-label="Send"]');
-      if (!btn) {
-        var form = editor.closest("form");
-        if (form) btn = form.querySelector('button[type="submit"]:not([disabled])');
+      if (!btn && current) {
+        var form = current.closest("form");
+        if (form) btn = form.querySelector('button[type="submit"]');
       }
       if (btn && !btn.disabled) {
         btn.click();
         addLog("Send CLICKED (attempt #" + attempts + ")");
-      } else if (attempts < 5) {
-        setTimeout(tryClick, 150);
+      } else if (attempts < 12) {
+        // The composer can take seconds after an unlock for React to enable
+        // Send; a stuck disabled button with text in the editor means the
+        // EditorView we filled was replaced — re-insert once on a fresh view.
+        if (attempts === 6 && !reinserted && current &&
+            (current.textContent || "").trim()) {
+          reinserted = true;
+          addLog("send retry: re-inserting on fresh EditorView");
+          insertText(WORD);
+        }
+        setTimeout(tryClick, 300);
       } else {
-        addLog("WARN: no send btn after 5 tries");
+        addLog("WARN: no send btn after " + attempts + " tries");
       }
     }
     tryClick();
@@ -718,7 +964,7 @@
     var ok = insertText(WORD);
     if (!ok) {
       addLog("insertText failed, trying paste fallback");
-      if (editor) {
+      if (editor && document.hasFocus()) {
         editor.focus();
         var dt = new DataTransfer();
         dt.setData("text/plain", WORD);
@@ -757,10 +1003,12 @@
     if (streamingUrl !== null && streamingUrl !== url) {
       streamingUrl = null;
       stoppedAt = null;
+      domDirty = true; // navigation invalidates every cached element
     }
     if (unlockedUrl !== null && unlockedUrl !== url) {
       unlockedUrl = null;
       stoppedAt = null;
+      domDirty = true;
     }
     // Reset the "seen streaming" guard on navigation so a fresh chat always
     // waits for the Stop button before it will ever send "continue".
@@ -769,7 +1017,15 @@
         addLog("URL changed — resetting seen-streaming guard");
       }
       seenStreamingOnUrl = null;
+      domDirty = true;
     }
+
+    // Keep-alive must run REGARDLESS of whether the editor or PIN screen is
+    // showing. ChatGPT's 60s inactivity relock timer fires even on the PIN
+    // screen, so we need to poke the page before that. Previously keepalive
+    // only ran when the editor existed, which meant the locked-chat would
+    // auto-relock while waiting for or just after PIN entry.
+    keepalive(now);
 
     var editor = getEditor();
     if (!editor) {
@@ -785,18 +1041,24 @@
       addLog("locked: access restored");
     }
 
-    keepalive(now);
-
     if (isStreaming()) {
       if (streamingUrl === null) addLog("streaming STARTED");
       streamingUrl = url;
       seenStreamingOnUrl = url;  // ← we have now witnessed streaming on this URL
       unlockedUrl = null;
       stoppedAt = null;
-    } else if (streamingUrl !== null || unlockedUrl !== null) {
+    } else if (streamingUrl !== null || unlockedUrl !== null || seenStreamingOnUrl === url) {
+      // Three reasons to be in the "waiting to continue" state:
+      //   1. streamingUrl !== null — we saw streaming and it just stopped.
+      //   2. unlockedUrl !== null — PIN unlock just completed, waiting for settle.
+      //   3. seenStreamingOnUrl === url — we previously witnessed streaming on
+      //      this URL (or a PIN unlock set this), so it's safe to auto-continue.
+      //      This covers the case where the chat relocks, we re-unlock, and
+      //      need to resume without seeing a fresh streaming session first.
       if (stoppedAt === null) stoppedAt = now;
       if (now - stoppedAt >= SETTLE_MS) {
         var finishedReply = streamingUrl !== null;
+        var wasUnlock = unlockedUrl !== null;
         streamingUrl = null;
         unlockedUrl = null;
         stoppedAt = null;
@@ -809,15 +1071,16 @@
           return;
         }
         // Only send "continue" if we have already witnessed at least one
-        // streaming session on this URL (or a PIN unlock that set unlockedUrl).
-        // This prevents the spam that happened when opening a chat mid-reply:
-        // the script had never seen a Stop button, so streamingUrl was null,
-        // but after the reply finished unlockedUrl caused an immediate send.
-        if (seenStreamingOnUrl !== url && !finishedReply) {
+        // streaming session on this URL (or a PIN unlock that set unlockedUrl /
+        // seenStreamingOnUrl). This prevents the spam that happened when
+        // opening a chat mid-reply: the script had never seen a Stop button,
+        // so streamingUrl was null, but after the reply finished unlockedUrl
+        // caused an immediate send.
+        if (seenStreamingOnUrl !== url && !finishedReply && !wasUnlock) {
           addLog("continue suppressed: no streaming witnessed yet on this URL");
           return;
         }
-        if (!finishedReply) addLog("starting continue after PIN unlock");
+        if (!finishedReply) addLog("starting continue after PIN unlock / resume");
         sendContinue(editor, url);
       }
     }
@@ -825,6 +1088,7 @@
 
   function start() {
     addLog("start() readyState=" + document.readyState);
+    installDomWatcher();
     scheduleNext();
     // Flush log on page unload.
     window.addEventListener("beforeunload", flushLog);
