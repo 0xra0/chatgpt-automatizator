@@ -16,6 +16,9 @@
 //! Zero non-std dependencies. Single static binary. Sleeps between polls so it
 //! is idle almost all the time.
 
+use std::fs::{OpenOptions, create_dir_all};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -46,11 +49,15 @@ fn main() -> ExitCode {
     let mut misses = 0u32;
     let mut last_focused = Instant::now();
     let keep_focus = Duration::from_millis(cfg.keep_focus_ms);
+    let mut relauncher = Relauncher::new(&cfg);
 
     loop {
         match hypr::clients() {
             Ok(clients) => {
                 misses = 0;
+                let window_present = hypr::find_window(&clients, &cfg.window_class).is_some();
+                relauncher.tick(window_present);
+
                 let Some(win) = hypr::find_window(&clients, &cfg.window_class) else {
                     last_focused = Instant::now();
                     thread::sleep(Duration::from_millis(cfg.idle_ms));
@@ -76,6 +83,15 @@ fn main() -> ExitCode {
                         // EditorView API, and clicks the Send button.
                         // The daemon only monitors.
                     }
+                }
+
+                // After a relaunch the page reloads and custom.js starts its
+                // sentinel counter from 0 again — reset the baseline so new
+                // sentinels are still detected.
+                if relauncher.just_launched() {
+                    last_done = -1;
+                    last_title.clear();
+                    relauncher.clear_just_launched();
                 }
 
                 // Focus policy: the daemon NEVER changes focus unless the
@@ -178,6 +194,246 @@ fn parse_done_sentinel(title: &str) -> Option<i64> {
     let tag = "__CG_DONE__";
     let rest = title.strip_prefix(tag)?;
     rest.parse::<i64>().ok()
+}
+
+// --- relaunch watchdog ------------------------------------------------------
+//
+// Turning a TV off with its own power button drops the HDMI link (HPD), so
+// Hyprland destroys the wl_output global. Clients caught in the Wayland
+// global-removal race are killed with a fatal protocol error — the Pake/
+// WebKitGTK app dies with the screen. The daemon is headless and survives,
+// so it watches for the window vanishing and relaunches the app:
+//
+//  * only after the window was seen at least once (no spawn at boot),
+//  * after --relaunch-grace-ms (short HDMI blinks recover on their own),
+//  * preferably once a monitor exists again — but after
+//    --relaunch-monitor-wait-ms it relaunches anyway, because the
+//    auto-continue loop runs fine without a visible screen,
+//  * with exponential backoff if the relaunched app dies again quickly
+//    (crash-loop guard), and every launch's stdout/stderr is appended to
+//    ~/.local/state/chatgpt-relaunch.log so the next real crash is
+//    diagnosable instead of silent.
+
+const RELAUNCH_MAX_BACKOFF: Duration = Duration::from_secs(300);
+const RELAUNCH_CRASH_LOOP_WINDOW: Duration = Duration::from_secs(60);
+const RELAUNCH_HEALTHY_RUN: Duration = Duration::from_secs(120);
+
+struct Relauncher {
+    enabled: bool,
+    cmd: String,
+    grace: Duration,
+    monitor_wait: Duration,
+    /// Current delay before the next relaunch (starts at `grace`, doubles on
+    /// crash-loop).
+    backoff: Duration,
+    /// The window was seen at least once — protection is armed.
+    seen_window: bool,
+    /// When the window was first noticed missing (None while present).
+    gone_since: Option<Instant>,
+    child: Option<Child>,
+    child_started: Option<Instant>,
+    just_launched: bool,
+    log_path: PathBuf,
+}
+
+impl Relauncher {
+    fn new(cfg: &Config) -> Self {
+        let cmd = cfg.relaunch_cmd.clone().unwrap_or_else(default_relaunch_cmd);
+        Relauncher {
+            enabled: cfg.relaunch,
+            cmd,
+            grace: Duration::from_millis(cfg.relaunch_grace_ms.max(1)),
+            monitor_wait: Duration::from_millis(cfg.relaunch_monitor_wait_ms),
+            backoff: Duration::from_millis(cfg.relaunch_grace_ms.max(1)),
+            seen_window: false,
+            gone_since: None,
+            child: None,
+            child_started: None,
+            just_launched: false,
+            log_path: state_log_path("chatgpt-relaunch.log"),
+        }
+    }
+
+    fn just_launched(&self) -> bool {
+        self.just_launched
+    }
+
+    fn clear_just_launched(&mut self) {
+        self.just_launched = false;
+    }
+
+    /// Called once per poll with the current window presence.
+    fn tick(&mut self, window_present: bool) {
+        if !self.enabled {
+            return;
+        }
+        self.reap();
+
+        if window_present {
+            self.seen_window = true;
+            self.gone_since = None;
+            // A launch that survived a healthy run resets the backoff.
+            if self
+                .child_started
+                .is_some_and(|t| t.elapsed() >= RELAUNCH_HEALTHY_RUN)
+            {
+                self.backoff = self.grace;
+            }
+            return;
+        }
+
+        // Never saw the window yet (fresh daemon start) — nothing to protect.
+        if !self.seen_window {
+            return;
+        }
+        // A relaunch is already running and simply hasn't mapped a window yet.
+        if self.child.is_some() {
+            return;
+        }
+
+        let since = match self.gone_since {
+            Some(t) => t,
+            None => {
+                self.gone_since = Some(Instant::now());
+                return;
+            }
+        };
+        if since.elapsed() < self.backoff {
+            return;
+        }
+
+        // Prefer waiting for a monitor so the app opens onto a screen, but
+        // don't wait forever — the automation works headless too.
+        let monitors = hypr::monitor_count().unwrap_or(0);
+        if monitors == 0 && since.elapsed() < self.monitor_wait {
+            debug!(
+                "chatgpt window gone {:?}, no monitor yet — waiting ({} ms cap)",
+                since.elapsed(),
+                self.monitor_wait.as_millis()
+            );
+            return;
+        }
+
+        self.launch();
+    }
+
+    /// Reap a previously spawned child so it never becomes a zombie, and
+    /// adjust the backoff if it died quickly (crash-loop).
+    fn reap(&mut self) {
+        let Some(child) = self.child.as_mut() else { return };
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let uptime = self
+                    .child_started
+                    .map(|t| t.elapsed())
+                    .unwrap_or_default();
+                info!(
+                    "relaunched chatgpt exited after {:?} ({})",
+                    uptime, status
+                );
+                if uptime < RELAUNCH_CRASH_LOOP_WINDOW {
+                    self.backoff = (self.backoff * 2).min(RELAUNCH_MAX_BACKOFF);
+                    warn!(
+                        "crash-loop suspected — next relaunch delay {:?}",
+                        self.backoff
+                    );
+                }
+                self.child = None;
+                self.child_started = None;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                warn!("failed to poll relaunched chatgpt: {}", e);
+                self.child = None;
+                self.child_started = None;
+            }
+        }
+    }
+
+    fn launch(&mut self) {
+        info!(
+            "chatgpt window gone — relaunching {:?} (app output → {})",
+            self.cmd,
+            self.log_path.display()
+        );
+        if let Some(parent) = self.log_path.parent() {
+            if let Err(e) = create_dir_all(parent) {
+                warn!("cannot create {}: {}", parent.display(), e);
+            }
+        }
+        let file = match OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log_path)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                warn!(
+                    "cannot open {}: {} — not relaunching this cycle",
+                    self.log_path.display(),
+                    e
+                );
+                return;
+            }
+        };
+        let stderr = match file.try_clone() {
+            Ok(f) => f,
+            Err(e) => {
+                warn!("cannot duplicate log handle: {} — not relaunching this cycle", e);
+                return;
+            }
+        };
+        // `exec` so sh doesn't linger; the child pid IS the app (chatgpt-safe
+        // itself execs the chatgpt binary).
+        let script = format!("exec {}", self.cmd);
+        match Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(file))
+            .stderr(Stdio::from(stderr))
+            .spawn()
+        {
+            Ok(child) => {
+                let pid = child.id();
+                self.child = Some(child);
+                self.child_started = Some(Instant::now());
+                self.gone_since = None;
+                self.just_launched = true;
+                info!("chatgpt relaunched (pid {})", pid);
+            }
+            Err(e) => {
+                warn!("relaunch failed: {} — will retry", e);
+                // Keep gone_since so the next tick retries after backoff.
+                self.gone_since.get_or_insert(Instant::now());
+            }
+        }
+    }
+}
+
+/// Default relaunch command: the wrapper when it exists (it picks WebKitGTK
+/// workarounds via PAKE_GFX_MODE), otherwise the plain binary.
+fn default_relaunch_cmd() -> String {
+    let path = std::env::var("PATH").unwrap_or_default();
+    for candidate in ["chatgpt-safe", "chatgpt"] {
+        for dir in std::env::split_paths(&path) {
+            if dir.join(candidate).is_file() {
+                return candidate.to_string();
+            }
+        }
+    }
+    "chatgpt".to_string()
+}
+
+/// `~/.local/state/chatgpt-relaunch.log` (or $XDG_STATE_HOME).
+fn state_log_path(name: &str) -> PathBuf {
+    let base = std::env::var("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+            PathBuf::from(home).join(".local/state")
+        });
+    base.join(name)
 }
 
 /// Focus the ChatGPT window and type the word via send_shortcut.

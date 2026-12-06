@@ -204,6 +204,15 @@ OPTIONS:
     --no-steal-focus       Never steal focus (default)
     --steal-focus          Opt in: refocus after --keep-focus-ms unfocused,
                            same workspace only
+    --no-relaunch          Never relaunch the ChatGPT app (default: on)
+    --relaunch-cmd <STR>   Command used to relaunch (default: chatgpt-safe
+                           when on PATH, else chatgpt; run via sh -c)
+    --relaunch-grace-ms <N>  Wait before relaunching after the window
+                           disappears (default 15000; doubles on crash-loop,
+                           capped at 5 min)
+    --relaunch-monitor-wait-ms <N>
+                           Wait for a monitor before relaunching into a
+                           screen-less session (default 600000, 0=immediately)
     --once                 Send the word once and exit (testing)
 -v, --verbose              Verbose logging to stderr
 -V, --version              Print version and exit
@@ -411,6 +420,32 @@ WebKitGTK 2.50 re-rasterises the whole layer on every scale change.
 ---
 
 ## Troubleshooting
+
+- **App dies when the TV is powered off (and is gone when it's back on)** —
+  a TV's power button drops the HDMI link (HPD), so Hyprland destroys the
+  `wl_output` global, and clients caught in the Wayland global-removal race
+  get killed with a fatal protocol error (Hyprland issue #15635; the same
+  crash signature hits kitty, Telegram, Xwayland, …). Nothing inside the
+  webview can prevent it — the client is killed at the protocol level.
+  Fixed with the daemon's **relaunch watchdog** (on by default):
+
+  1. The daemon is headless, so it survives the TV power-off.
+  2. When the ChatGPT window disappears (after having been seen once), it
+     waits `--relaunch-grace-ms` (15 s — short HDMI blinks recover on their
+     own), then relaunches the app.
+  3. It prefers waiting until a monitor exists again
+     (`--relaunch-monitor-wait-ms`, 10 min), but the auto-continue loop
+     works fine without a visible screen, so after that it relaunches into
+     the screen-less session anyway.
+  4. If the relaunched app dies again within 60 s (crash-loop), the delay
+     doubles up to 5 min, and every launch's stdout/stderr is appended to
+     `~/.local/state/chatgpt-relaunch.log` so the next real crash is
+     diagnosable instead of silent.
+
+  If you close the app on purpose, pass `--no-relaunch` (edit
+  `~/.config/hypr/chatgpt-continue.conf`). Also note: letting hypridle DPMS
+  the screen off (it already does after 20 min) does **not** drop HDMI, so
+  nothing crashes — the TV's own power button is what triggers the race.
 
 - **Auto-continue doesn't fire** — make sure you're running the patched Pake
   binary (with `runtime-template`). Check:

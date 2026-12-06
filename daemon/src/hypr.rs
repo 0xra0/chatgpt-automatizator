@@ -149,6 +149,50 @@ fn parse_workspace_id(body: &str) -> Option<i64> {
     field_int(trimmed, "id", "")
 }
 
+/// Count monitors currently known to Hyprland (`j/monitors`). Used by the
+/// relaunch watchdog: after a TV/monitor power-off drops the output, the
+/// daemon waits for at least one monitor to exist again before spawning the
+/// app back into the session (unless the wait timeout elapses).
+pub fn monitor_count() -> Result<usize, String> {
+    let body = request_raw("j/monitors")?;
+    Ok(count_top_level_objects(&body))
+}
+
+/// Count top-level JSON objects in an array body (tolerant of surrounding
+/// whitespace / non-array junk). Shared by the clients and monitors parsers.
+fn count_top_level_objects(body: &str) -> usize {
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i] != b'[' {
+        i += 1;
+    }
+    if i == bytes.len() {
+        return 0;
+    }
+    i += 1; // consume '['
+    let mut n = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b',' || bytes[i] == b'\n' || bytes[i] == b'\r' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b']' {
+            break;
+        }
+        if bytes[i] != b'{' {
+            i += 1;
+            continue;
+        }
+        match scan_object(bytes, i) {
+            Ok((_, next)) => {
+                n += 1;
+                i = next;
+            }
+            Err(_) => break,
+        }
+    }
+    n
+}
+
 /// Focus a window by Hyprland address (e.g. "0x1234abcd"). The address comes
 /// from `j/clients` as a hex string; Hyprland's dispatch expects `address:0x…`.
 pub fn focus_address(addr: &str) -> Result<String, String> {
@@ -358,6 +402,25 @@ mod tests {
         let body = r#"{"class":"foot","title":"sh","address":"0x1"}"#;
         let aw = parse_activewindow(body).expect("a focused client");
         assert_eq!(aw.class.as_deref(), Some("foot"));
+    }
+
+    #[test]
+    fn monitor_count_counts_objects() {
+        assert_eq!(count_top_level_objects("[]"), 0);
+        assert_eq!(
+            count_top_level_objects(r#"[{"name":"HDMI-A-1","disabled":false},{"name":"DP-1"}]"#),
+            2
+        );
+        assert_eq!(count_top_level_objects(""), 0);
+        assert_eq!(count_top_level_objects("not json"), 0);
+    }
+
+    #[test]
+    fn monitor_count_tolerates_braces_in_strings() {
+        assert_eq!(
+            count_top_level_objects(r#"[{"description":"XMD Mi TV {weird}]"}]"]"#),
+            1
+        );
     }
 
     #[test]

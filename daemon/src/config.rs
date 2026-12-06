@@ -27,6 +27,27 @@ pub struct Config {
     /// re-enables refocusing for setups where the pulse alone is not enough;
     /// it still only refocuses within the active workspace.
     pub steal_focus: bool,
+    /// Auto-relaunch the ChatGPT app when its window disappears after it was
+    /// seen at least once. ON by default: turning a TV/monitor off with its
+    /// power button drops the HDMI link, Hyprland removes the wl_output
+    /// global, and the Wayland output-removal race kills the Pake/WebKitGTK
+    /// client with a fatal protocol error. The daemon (headless) survives,
+    /// so it relaunches the app — immediately when a monitor is present
+    /// again, or after --relaunch-monitor-wait-ms if the screen stays off
+    /// (the auto-continue loop works without a visible screen).
+    /// Disable with --no-relaunch if you close the app on purpose.
+    pub relaunch: bool,
+    /// Command used to relaunch the app (default: `chatgpt-safe` when found
+    /// on PATH, else `chatgpt`). Run through `sh -c`, so redirects work.
+    pub relaunch_cmd: Option<String>,
+    /// Grace period between noticing the window is gone and relaunching (ms).
+    /// Covers short HDMI blinks: if the app survived and the window returns
+    /// within this window, nothing is spawned. Doubles on crash-loop
+    /// (child exits < 60 s after launch), capped at 5 min.
+    pub relaunch_grace_ms: u64,
+    /// How long to wait for a monitor to (re)appear before relaunching into
+    /// a screen-less session anyway (ms). 0 relaunches immediately.
+    pub relaunch_monitor_wait_ms: u64,
     /// Verbose logging to stderr.
     pub verbose: bool,
     /// `--once`: send the word a single time and exit (testing).
@@ -44,6 +65,10 @@ impl Default for Config {
             key_interval_ms: 45,
             keep_focus_ms: 30000,
             steal_focus: false,
+            relaunch: true,
+            relaunch_cmd: None,
+            relaunch_grace_ms: 15000,
+            relaunch_monitor_wait_ms: 600_000,
             verbose: false,
             once: false,
         }
@@ -75,6 +100,15 @@ impl Config {
                 "--keep-focus-ms" => cfg.keep_focus_ms = take_u64(&mut args, "--keep-focus-ms"),
                 "--no-steal-focus" => cfg.steal_focus = false,
                 "--steal-focus" => cfg.steal_focus = true,
+                "--no-relaunch" => cfg.relaunch = false,
+                "--relaunch" => cfg.relaunch = true,
+                "--relaunch-cmd" => cfg.relaunch_cmd = Some(take_value(&mut args, "--relaunch-cmd")),
+                "--relaunch-grace-ms" => {
+                    cfg.relaunch_grace_ms = take_u64(&mut args, "--relaunch-grace-ms")
+                }
+                "--relaunch-monitor-wait-ms" => {
+                    cfg.relaunch_monitor_wait_ms = take_u64(&mut args, "--relaunch-monitor-wait-ms")
+                }
                 other => {
                     eprintln!("chatgpt-continue: unknown argument {other:?} (try --help)");
                     std::process::exit(2);
@@ -127,6 +161,16 @@ fn print_help() {
              --no-steal-focus       Never steal focus (default)
              --steal-focus          Opt in: refocus after --keep-focus-ms unfocused,
                                     same workspace only\n\
+             --no-relaunch          Never relaunch the ChatGPT app (default: on)
+             --relaunch-cmd <STR>   Command used to relaunch (default: chatgpt-safe
+                                    when on PATH, else chatgpt; run via sh -c)
+             --relaunch-grace-ms <N>  Wait before relaunching after the window
+                                    disappears (default 15000; doubles on
+                                    crash-loop, capped at 5 min)
+             --relaunch-monitor-wait-ms <N>
+                                    Wait for a monitor before relaunching into
+                                    a screen-less session (default 600000, 0=
+                                    immediately)
              --once                 Send the word once to the target window and exit\n\
          -v, --verbose              Verbose logging to stderr\n\
          -V, --version             Print version and exit\n\
