@@ -97,6 +97,7 @@ class FakeDocument {
   }
   querySelector(s) { return this.querySelectorAll(s)[0] || null; }
   querySelectorAll(s) { return matchAll(this, s); }
+  hasFocus() { return true; } // real documents have this; webview always focusable here
   contains(n) { return this.documentElement.contains(n); }
   addEventListener(t,fn){ (this._listeners[t]=this._listeners[t]||[]).push(fn); }
   dispatchEvent(e){ (this._listeners[e.type]||[]).forEach(fn=>fn(e)); return true; }
@@ -493,6 +494,76 @@ console.log("\n=== TEST 8: Chat opens idle (no streaming, no lock) — no contin
   // Sit for 30 seconds doing nothing.
   env.advanceTime(30000);
   assert("no continue spam on idle chat open", sent === 0, `sent=${sent}`);
+}
+
+// === TEST 9: Chat opens with a FINISHED assistant reply — continue must send ===
+console.log("\n=== TEST 9: Chat opens with finished assistant reply — one continue ===\n");
+{
+  const env = createEnv();
+  env.win.location.href = "https://chatgpt.com/c/finished-chat";
+
+  const editor = new FakeElement("div");
+  editor.setAttribute("role", "textbox");
+  editor.setAttribute("contenteditable", "true");
+  const send = new FakeElement("button");
+  send.setAttribute("data-testid", "send-button");
+  const userMsg = new FakeElement("div");
+  userMsg.setAttribute("data-message-author-role", "user");
+  userMsg.textContent = "write me a long story";
+  const botMsg = new FakeElement("div");
+  botMsg.setAttribute("data-message-author-role", "assistant");
+  botMsg.textContent = "Once upon a time...";
+
+  let sent = 0;
+  let pasted = "";
+  editor.addEventListener("paste", event => {
+    pasted = event.clipboardData.getData("text/plain");
+    editor.textContent = pasted;
+  });
+  send.click = () => { sent++; };
+
+  // Page loads with the reply already complete: no Stop button ever seen.
+  env.doc.body.appendChild(userMsg);
+  env.doc.body.appendChild(botMsg);
+  env.doc.body.appendChild(editor);
+  env.doc.body.appendChild(send);
+
+  env.advanceTime(3000);
+  assert("continue sent after opening a finished chat", sent === 1, `sent=${sent}`);
+  assert("correct word pasted", pasted === "continue", `pasted=${pasted}`);
+
+  // Must not double-send while waiting for the next streaming to begin.
+  env.advanceTime(30000);
+  assert("no double-send after opening", sent === 1, `sent=${sent}`);
+}
+
+// === TEST 10: Chat whose LAST message is from the user stays suppressed ===
+console.log("\n=== TEST 10: Chat ends on a user message — no continue ===\n");
+{
+  const env = createEnv();
+  env.win.location.href = "https://chatgpt.com/c/user-final-chat";
+
+  const editor = new FakeElement("div");
+  editor.setAttribute("role", "textbox");
+  editor.setAttribute("contenteditable", "true");
+  const send = new FakeElement("button");
+  send.setAttribute("data-testid", "send-button");
+  const botMsg = new FakeElement("div");
+  botMsg.setAttribute("data-message-author-role", "assistant");
+  const userMsg = new FakeElement("div");
+  userMsg.setAttribute("data-message-author-role", "user");
+  userMsg.textContent = "thanks, that is all";
+
+  let sent = 0;
+  send.click = () => { sent++; };
+
+  env.doc.body.appendChild(botMsg);
+  env.doc.body.appendChild(userMsg);
+  env.doc.body.appendChild(editor);
+  env.doc.body.appendChild(send);
+
+  env.advanceTime(30000);
+  assert("no continue when the last message is the user's", sent === 0, `sent=${sent}`);
 }
 
 // === SUMMARY ===

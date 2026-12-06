@@ -67,6 +67,12 @@
   var LOG_FLUSH_MS = 5000;     // batch localStorage writes every 5s
   var RESUME_DELAY_MS = 1200;  // wait after resize/fullscreen ends before resume
 
+  // Minimum gap between two "continue" sends. Normally a full streaming
+  // session separates sends, but the assistant-final path (below) can fire
+  // when streaming has not started yet — e.g. the Send click did not take
+  // effect. The cooldown prevents a double-send in that gap.
+  var SEND_COOLDOWN_MS = 5000;
+
   // How long to cache a detectLockedState() result. The lock screen is stable
   // for seconds at a time; there is no value in re-scanning the DOM every tick.
   var LOCK_DETECT_DEBOUNCE_MS = 500;
@@ -109,6 +115,15 @@
   // Prevents sending "continue" on page-load / chat-open when ChatGPT is
   // already in the middle of a reply and we have never seen a Stop button yet.
   var seenStreamingOnUrl = null;
+
+  // True when the LAST message in the conversation is from the assistant —
+  // i.e. a finished reply is sitting there waiting to be continued. This is
+  // recomputed in scanDom() from [data-message-author-role]. It lets the
+  // automator resume a long conversation right after opening a chat whose
+  // last reply already completed (no Stop button will ever be witnessed on
+  // that URL), while still suppressing chats that end on a user message.
+  var lastMsgAssistant = false;
+  var lastSentAt = 0;          // timestamp of the last sendContinue()
 
   var lastKeepalive = 0;       // timestamp of last keep-alive poke
   var lastSilentUnlock = 0;    // timestamp of last silent API unlock
@@ -320,6 +335,17 @@
       }
       // A display:none stop button is not streaming.
       stopBtnCached = btn && isElementShown(btn) ? btn : null;
+      // Who wrote the last message? ChatGPT stamps every conversation
+      // message with data-message-author-role; DOM order is conversation
+      // order. An assistant-final message means a reply is complete and can
+      // safely be continued even if we never saw streaming on this URL.
+      lastMsgAssistant = false;
+      var msgs = document.querySelectorAll("[data-message-author-role]");
+      for (var mi = msgs.length - 1; mi >= 0; mi--) {
+        var role = (msgs[mi].getAttribute("data-message-author-role") || "").toLowerCase();
+        if (role === "assistant") { lastMsgAssistant = true; break; }
+        if (role === "user") break;
+      }
     } else {
       // No composer → possibly a PIN / access-expired screen. Refresh the
       // lock cache in the same pass so the tick never needs its own scan.
@@ -961,6 +987,7 @@
   }
 
   function sendContinue(editor, url) {
+    lastSentAt = Date.now();
     var ok = insertText(WORD);
     if (!ok) {
       addLog("insertText failed, trying paste fallback");
@@ -1047,7 +1074,8 @@
       seenStreamingOnUrl = url;  // ← we have now witnessed streaming on this URL
       unlockedUrl = null;
       stoppedAt = null;
-    } else if (streamingUrl !== null || unlockedUrl !== null || seenStreamingOnUrl === url) {
+    } else if (streamingUrl !== null || unlockedUrl !== null ||
+               seenStreamingOnUrl === url || lastMsgAssistant) {
       // Three reasons to be in the "waiting to continue" state:
       //   1. streamingUrl !== null — we saw streaming and it just stopped.
       //   2. unlockedUrl !== null — PIN unlock just completed, waiting for settle.
@@ -1072,15 +1100,26 @@
         }
         // Only send "continue" if we have already witnessed at least one
         // streaming session on this URL (or a PIN unlock that set unlockedUrl /
-        // seenStreamingOnUrl). This prevents the spam that happened when
-        // opening a chat mid-reply: the script had never seen a Stop button,
-        // so streamingUrl was null, but after the reply finished unlockedUrl
-        // caused an immediate send.
+        // seenStreamingOnUrl), OR the conversation's last message is a finished
+        // assistant reply — opening such a chat must resume the loop, which is
+        // the whole point of the automator. Chats whose last message is from
+        // the user have nothing to continue and stay suppressed.
         if (seenStreamingOnUrl !== url && !finishedReply && !wasUnlock) {
-          addLog("continue suppressed: no streaming witnessed yet on this URL");
-          return;
+          if (!lastMsgAssistant) {
+            addLog("continue suppressed: no streaming witnessed yet on this URL");
+            return;
+          }
+          // Assistant-final path: we may be in the gap right after our own
+          // send (streaming not started yet). Respect the cooldown so we
+          // never double-send.
+          if (lastSentAt && now - lastSentAt < SEND_COOLDOWN_MS) {
+            addLog("assistant-final: cooling down after last send");
+            return;
+          }
+          addLog("starting continue: assistant reply already finished");
+        } else if (!finishedReply) {
+          addLog("starting continue after PIN unlock / resume");
         }
-        if (!finishedReply) addLog("starting continue after PIN unlock / resume");
         sendContinue(editor, url);
       }
     }
